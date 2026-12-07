@@ -54,6 +54,7 @@ from datetime import datetime, timezone
 import config
 from core import stash_client
 from core.hw_encoder import EncoderConfig, resolve_h264_encoder
+from core.redact import ffmpeg_stash_input, open_redacting_log
 from core.vertical import redact_apikey, vdebug
 from core.vertical_selection import select_side_clips
 # Reuse the Live TV pipe backends + platform probes verbatim — the byte-forwarding
@@ -108,12 +109,8 @@ _SEG_FILE_RE = re.compile(r"seg(\d+)\.ts$")
 
 
 def _stash_stream_url(scene_id: str) -> str:
-    stash_base = config.get_stash_base()
-    api_key = getattr(config, "STASH_API_KEY", "")
-    url = f"{stash_base}/scene/{scene_id}/stream"
-    if api_key:
-        url += f"?apikey={api_key}"
-    return url
+    """Key-free Stash stream URL; pair with `ffmpeg_stash_input` for the ApiKey header."""
+    return f"{config.get_stash_base()}/scene/{scene_id}/stream"
 
 
 def _in_seek(seconds: float) -> list:
@@ -165,11 +162,11 @@ def build_composite_cmd(ffmpeg_bin: str, left_id: str, center_id: str,
 
     return common_pre + [
         # input 0 — left side (loops), phased to the timeline
-        *pace, "-stream_loop", "-1", *_in_seek(left_seek), "-i", left_url,
+        *pace, "-stream_loop", "-1", *_in_seek(left_seek), *ffmpeg_stash_input(left_url),
         # input 1 — center (the clock); seek applies here only
-        *pace, *_in_seek(seek), "-i", center_url,
+        *pace, *_in_seek(seek), *ffmpeg_stash_input(center_url),
         # input 2 — right side (loops), phased to the timeline
-        *pace, "-stream_loop", "-1", *_in_seek(right_seek), "-i", right_url,
+        *pace, "-stream_loop", "-1", *_in_seek(right_seek), *ffmpeg_stash_input(right_url),
         # Each lane: scale to COVER the 608×1080 cell (force_original_aspect_ratio=
         # increase), then centre-crop to exactly 608×1080.  A plain `scale=-2:1080`
         # leaves the width driven by aspect, so a source narrower than 608/1080
@@ -216,7 +213,7 @@ def build_audio_cmd(ffmpeg_bin: str, center_id: str, seek: float, sub_out_a: str
     if duration and duration > 0:
         af_chain += ",apad"  # pad silence to the run length (paired with -t below)
     return common_pre + [
-        *list(pace_args), *_in_seek(seek), "-i", center_url,
+        *list(pace_args), *_in_seek(seek), *ffmpeg_stash_input(center_url),
         "-map", "0:a:0?", "-vn", "-sn",
         "-af", af_chain,
         "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
@@ -285,7 +282,7 @@ class _VerticalSessionManager:
                     os.rename(path, old)
             except OSError:
                 pass
-            return open(path, "a", encoding="utf-8", errors="replace")
+            return open_redacting_log(path)
         except Exception as exc:
             logger.warning(f"Vertical FFmpeg: could not open log file for {sid!r}: {exc}")
             return None
@@ -857,7 +854,7 @@ class _VerticalSessionManager:
                     "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
                     "-f", "s16le", sub_out_a,
                 ]
-                self._log_session(sid, f"audio silence-filler cmd: {' '.join(silence_cmd)}")
+                self._log_session(sid, f"audio silence-filler cmd: {redact_apikey(' '.join(silence_cmd))}")
                 sub_a = await asyncio.create_subprocess_exec(
                     *silence_cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
                 )

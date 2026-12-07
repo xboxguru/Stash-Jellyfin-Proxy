@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 import httpx
 from starlette.responses import JSONResponse, Response, StreamingResponse, RedirectResponse
 from starlette.requests import Request
@@ -7,10 +8,22 @@ from starlette.background import BackgroundTask
 import config
 from core import stash_client, jellyfin_mapper
 from core.jellyfin_mapper import decode_id, is_vertical_id
+from core.redact import stash_http_client, strip_apikey
 
 logger = logging.getLogger(__name__)
 
-stream_client = httpx.AsyncClient(verify=getattr(config, "STASH_VERIFY_TLS", False), timeout=None)
+# Authenticates to Stash with the ApiKey header (never an apikey= URL param).
+stream_client = stash_http_client(verify=getattr(config, "STASH_VERIFY_TLS", False), timeout=None)
+
+# Client request headers never forwarded to Stash: the client's credentials for
+# *this proxy* (Jellyfin token, UI session cookie) are none of Stash's business,
+# and a client-supplied ApiKey must not override ours.
+_NO_FORWARD_HEADERS = {
+    "host", "authorization", "x-emby-authorization", "x-emby-token",
+    "x-mediabrowser-token", "cookie", "apikey",
+}
+
+_URI_ATTR_RE = re.compile(r'URI="([^"]*)"')
 
 async def endpoint_playback_info(request: Request):
     raw_item_id = request.path_params.get("item_id", "")
@@ -109,19 +122,22 @@ def _requires_transcode(scene: dict) -> bool:
     
     return (v_codec and v_codec not in safe_codecs) or (container and container not in safe_containers)
 
-async def _rewrite_hls_playlist(stash_base: str, raw_id: str, item_id: str, apikey: str) -> Response:
+async def _rewrite_hls_playlist(stash_base: str, raw_id: str, item_id: str) -> Response:
+    # Key-free URL: stream_client sends the ApiKey header, so Stash's playlist also
+    # comes back without apikey= on its segment lines.
     stash_m3u8_url = f"{stash_base}/scene/{raw_id}/stream.m3u8"
-    if apikey:
-        stash_m3u8_url += f"?apikey={apikey}"
-    # §2.8 — record the resolved Stash transcode URL we proxy to (apikey redacted).
-    logger.info(f"HLS: proxying Stash transcode scene={raw_id} -> {stash_base}/scene/{raw_id}/stream.m3u8")
+    # §2.8 — record the resolved Stash transcode URL we proxy to.
+    logger.info(f"HLS: proxying Stash transcode scene={raw_id} -> {stash_m3u8_url}")
     
     try:
         m3u8_resp = await stream_client.get(stash_m3u8_url, timeout=10.0)
         if m3u8_resp.status_code == 200:
+            # Segment lines become proxy paths (upstream query dropped); tag lines
+            # keep their content but any URI="..." attribute loses apikey params.
             rewritten_lines = [
-                f"/Videos/{item_id}/hls/{line.split('?')[0].split('/')[-1]}" 
-                if line.strip() and not line.startswith("#") else line 
+                f"/Videos/{item_id}/hls/{line.split('?')[0].split('/')[-1]}"
+                if line.strip() and not line.startswith("#")
+                else _URI_ATTR_RE.sub(lambda m: f'URI="{strip_apikey(m.group(1))}"', line)
                 for line in m3u8_resp.text.splitlines()
             ]
             return Response(content="\n".join(rewritten_lines), media_type="application/x-mpegURL", headers={"Access-Control-Allow-Origin": "*"})
@@ -131,8 +147,7 @@ async def _rewrite_hls_playlist(stash_base: str, raw_id: str, item_id: str, apik
     return Response(status_code=500)
 
 async def _stream_passthrough(url: str, request: Request, is_download: bool = False, download_filename: str = None) -> Response:
-    headers = dict(request.headers)
-    headers.pop("host", None)
+    headers = {k: v for k, v in request.headers.items() if k.lower() not in _NO_FORWARD_HEADERS}
     range_header = headers.get("range") or headers.get("Range")
     
     logger.debug(f"Stream request initiated -> URL: {url} | Range: {range_header}")
@@ -192,10 +207,7 @@ async def endpoint_subtitle(request: Request):
     lang = cap.get("language_code") or "und"
     cap_type = (cap.get("caption_type") or "srt").lower()
 
-    url = f"{caption_base}?lang={lang}&type={cap_type}"
-    apikey = getattr(config, "STASH_API_KEY", "")
-    if apikey:
-        url += f"&apikey={apikey}"
+    url = f"{strip_apikey(caption_base)}?lang={lang}&type={cap_type}"
 
     try:
         r = await stream_client.get(url)
@@ -240,20 +252,23 @@ async def endpoint_stream(request: Request):
     item_id = decode_id(raw_item_id)
     raw_id = item_id.replace("scene-", "")
     stash_base = config.get_stash_base()
-    apikey = getattr(config, "STASH_API_KEY", "")
     stash_stream_url = f"{stash_base}/scene/{raw_id}/stream"
-    
+
     scene = await stash_client.get_scene(raw_id)
     download_ext = scene["files"][0].get("format", "mp4").lower() if scene and scene.get("files") else "mp4"
     is_download = "download" in request.url.path.lower()
-    
+
     if is_download and scene and scene.get("files"):
-        dl_url = f"{stash_base}/scene/{raw_id}/stream"
-        if apikey: 
-            dl_url += f"?apikey={apikey}&download=true"
-        logger.info(f"Redirecting client download to raw file: {raw_id}")
-        return RedirectResponse(url=dl_url, status_code=302)
-        
+        # Proxied, not redirected: a redirect would hand the client a Stash URL
+        # (and formerly the Stash API key).  Clients only ever see proxy URLs.
+        logger.info(f"Download: proxying raw file for scene {raw_id}")
+        return await _stream_passthrough(
+            url=stash_stream_url,
+            request=request,
+            is_download=True,
+            download_filename=f"{raw_id}.{download_ext}",
+        )
+
     # Feature 2 — Client-Forced Transcoding.  Route by URL intent, not codec: any request
     # whose path ends in .m3u8 is served as Stash HLS.  A genuinely incompatible file always
     # takes this path; a compatible file only does so when the forced-transcode kill-switch is
@@ -278,7 +293,7 @@ async def endpoint_stream(request: Request):
             f"{('?' + request.url.query) if request.url.query else ''} "
             f"needs_transcode={needs_transcode} forced_enabled={forced_enabled}"
         )
-        return await _rewrite_hls_playlist(stash_base, raw_id, item_id, apikey)
+        return await _rewrite_hls_playlist(stash_base, raw_id, item_id)
 
     if needs_transcode:
         # Incompatible file requested without an .m3u8 extension — redirect the strict client
@@ -304,9 +319,6 @@ async def endpoint_stream(request: Request):
         except ValueError:
             pass
 
-    if apikey and "apikey=" not in stash_stream_url.lower():
-        stash_stream_url += f"{'&' if '?' in stash_stream_url else '?'}apikey={apikey}"
-
     return await _stream_passthrough(
         url=stash_stream_url, 
         request=request, 
@@ -329,9 +341,5 @@ async def endpoint_hls_segment(request: Request):
     segment = request.path_params.get("segment", "")
     
     stash_base = config.get_stash_base()
-    apikey = getattr(config, "STASH_API_KEY", "")
     stash_segment_url = f"{stash_base}/scene/{raw_id}/stream.m3u8/{segment}"
-    if apikey: 
-        stash_segment_url += f"?apikey={apikey}"
-        
     return await _stream_passthrough(stash_segment_url, request)

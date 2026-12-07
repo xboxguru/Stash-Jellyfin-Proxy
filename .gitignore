@@ -14,10 +14,14 @@ __pycache__/
 *$py.class
 .pytest_cache/
 
-# Logs
+# Logs (older versions wrote the Stash API key into these: never commit them)
 *.log
+*.log.*
+stash_jellyfin_proxy.log*
+livetv_ffmpeg/
+vertical_ffmpeg/
+client_logs/
 config/logos/
-*.log.?
 
 # IDE settings
 .vscode/

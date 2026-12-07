@@ -41,6 +41,7 @@ from starlette.responses import JSONResponse, Response
 import config
 from api import handy_devices
 from core import stash_client
+from core.redact import stash_http_client, strip_apikey
 
 logger = logging.getLogger(__name__)
 
@@ -139,7 +140,9 @@ _http_client: Optional[httpx.AsyncClient] = None
 def _client() -> httpx.AsyncClient:
     global _http_client
     if _http_client is None or _http_client.is_closed:
-        _http_client = httpx.AsyncClient(timeout=10.0)
+        # One client for both Stash (funscripts) and the Handy cloud API: the hook
+        # adds the Stash ApiKey header only for Stash-bound requests.
+        _http_client = stash_http_client(timeout=10.0)
     return _http_client
 
 
@@ -171,12 +174,10 @@ async def _fetch_funscript(funscript_url: Optional[str]) -> Optional[Dict[str, A
     the Stash key. Returns the parsed JSON or None on any failure."""
     if not funscript_url:
         return None
-    headers = {}
-    api_key = getattr(config, "STASH_API_KEY", "")
-    if api_key:
-        headers["ApiKey"] = api_key
+    # Stash may embed its key in returned paths; the client's hook sends it as a header.
+    funscript_url = strip_apikey(funscript_url)
     try:
-        resp = await _client().get(funscript_url, headers=headers)
+        resp = await _client().get(funscript_url)
         resp.raise_for_status()
         return resp.json()
     except Exception as e:

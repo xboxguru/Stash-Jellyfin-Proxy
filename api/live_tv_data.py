@@ -13,10 +13,13 @@ import httpx
 
 import config
 from core.jellyfin_mapper import encode_id, decode_id
+from core.redact import stash_http_client, strip_apikey
 
 logger = logging.getLogger(__name__)
 
-_live_client = httpx.AsyncClient(timeout=15.0, follow_redirects=True)
+# ApiKey header is added only for requests to Stash (also on redirect hops), so
+# Tunarr/XMLTV fetches through this client never carry the Stash key.
+_live_client = stash_http_client(timeout=15.0, follow_redirects=True)
 CACHE_TTL = 300           # 5-min TTL for M3U/XMLTV/channel-list caches
 _SCHEDULE_TTL = 86400.0   # rebuild Stash schedules every 24 h
 
@@ -134,11 +137,12 @@ def _custom_logo_path(tvg_id: str) -> str | None:
 
 
 def _stash_screenshot_url(scene_id: str) -> str:
-    """Return the proxied Stash screenshot URL for a scene."""
-    stash_base = config.get_stash_base()
-    apikey = getattr(config, "STASH_API_KEY", "")
-    url = f"{stash_base}/scene/{scene_id}/screenshot"
-    return f"{url}?apikey={apikey}" if apikey else url
+    """Key-free Stash screenshot URL for a scene — server-side use only.
+
+    Fetched through image_routes._proxy_image (ApiKey header added by its client);
+    never hand it to a browser or Jellyfin client, which get proxy URLs instead.
+    """
+    return f"{config.get_stash_base()}/scene/{scene_id}/screenshot"
 
 
 def _live_tv_enabled() -> bool:
@@ -912,10 +916,9 @@ async def _get_stash_channels() -> list[dict]:
             if raw_logo:
                 if not raw_logo.startswith("http"):
                     raw_logo = f"{config.get_stash_base()}{raw_logo}"
-                api_key = getattr(config, "STASH_API_KEY", "")
-                if api_key and "apikey=" not in raw_logo:
-                    raw_logo += f"{'&' if '?' in raw_logo else '?'}apikey={api_key}"
-                logo = raw_logo
+                # Server-side only (proxied via _proxy_image, which authenticates
+                # with the ApiKey header); Stash may embed its key in image_path.
+                logo = strip_apikey(raw_logo)
 
         ch: dict = {
             "tvg_id": cfg["tvg_id"],

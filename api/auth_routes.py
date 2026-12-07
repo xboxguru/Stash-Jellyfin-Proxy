@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.requests import Request
 import config
+from core.redact import redact
 import state
 from api.ui_routes import _check_login_rate_limit, _record_login_failure
 
@@ -260,14 +261,16 @@ async def endpoint_client_log(request: Request):
         # 4. Save with format: Jellyfin_AndroidTV_192.168.0.173_1775085060.log
         filename = os.path.join(log_dir, f"{safe_client_name}_{client_ip}_{int(time.time())}.log")
         
-        with open(filename, "wb") as f:
-            f.write(body)
+        # Client logs routinely contain the client's proxy token (api_key= in
+        # URLs, X-Emby-Token headers); mask credentials before they hit disk.
+        with open(filename, "w", encoding="utf-8") as f:
+            f.write(redact(body.decode("utf-8", errors="replace")))
             
         logger.info(f"Client crash log saved to {filename}")
         
     except Exception as e:
         logger.error(f"Failed to save client log: {e}")
-        return JSONResponse({"error": str(e)}, status_code=500)
+        return JSONResponse({"error": redact(str(e))}, status_code=500)
         
     # Always return OK so the client knows it was received
     return JSONResponse({"FileName": os.path.basename(filename)})

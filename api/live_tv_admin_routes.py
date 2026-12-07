@@ -8,6 +8,7 @@ import time
 from datetime import date as _date_cls, datetime, timezone
 
 import config
+from core.redact import redact
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response
 
@@ -67,12 +68,8 @@ async def endpoint_stash_tag_image(request: Request):
     tag_id = request.path_params.get("tag_id", "")
     if not re.match(r'^\d+$', tag_id):
         return Response(status_code=400)
-    stash_base = config.get_stash_base()
-    apikey = getattr(config, "STASH_API_KEY", "")
-    url = f"{stash_base}/tag/{tag_id}/image"
-    if apikey:
-        url += f"?apikey={apikey}"
-    from api.image_routes import _proxy_image
+    url = f"{config.get_stash_base()}/tag/{tag_id}/image"
+    from api.image_routes import _proxy_image  # image_client adds the ApiKey header
     return await _proxy_image(url)
 
 
@@ -89,13 +86,9 @@ async def endpoint_channel_logo_set_from_tag(request: Request):
     if not re.match(r'^\d+$', tag_id):
         return JSONResponse({"error": "invalid tag_id"}, status_code=400)
 
-    stash_base = config.get_stash_base()
-    apikey = getattr(config, "STASH_API_KEY", "")
-    image_url = f"{stash_base}/tag/{tag_id}/image"
-    if apikey:
-        image_url += f"?apikey={apikey}"
+    image_url = f"{config.get_stash_base()}/tag/{tag_id}/image"
 
-    from api.image_routes import image_client
+    from api.image_routes import image_client  # adds the ApiKey header for Stash
     try:
         r = await image_client.get(image_url)
         if r.status_code != 200:
@@ -103,7 +96,7 @@ async def endpoint_channel_logo_set_from_tag(request: Request):
         content = r.content
         ct = r.headers.get("content-type", "image/jpeg").split(";")[0].strip()
     except Exception as exc:
-        return JSONResponse({"error": str(exc)}, status_code=502)
+        return JSONResponse({"error": redact(str(exc))}, status_code=502)
 
     ext_map = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif"}
     ext = ext_map.get(ct, ".jpg")
@@ -506,7 +499,7 @@ async def endpoint_channel_logo_upload(request: Request):
         return JSONResponse({"ok": True})
     except Exception as exc:
         logger.error(f"LiveTV: logo upload failed for '{tvg_id}': {exc}")
-        return JSONResponse({"error": str(exc)}, status_code=500)
+        return JSONResponse({"error": redact(str(exc))}, status_code=500)
 
 
 async def endpoint_epg_scene_match(request: Request):
@@ -617,14 +610,10 @@ async def endpoint_scene_screenshot(request: Request):
     if not re.match(r'^\d+$', scene_id):
         return Response(status_code=400)
 
-    stash_base = config.get_stash_base()
-    apikey = getattr(config, "STASH_API_KEY", "")
-    url = f"{stash_base}/scene/{scene_id}/screenshot"
-    if apikey:
-        url += f"?apikey={apikey}"
+    url = _stash_screenshot_url(scene_id)
 
     try:
-        r = await _live_client.get(url)
+        r = await _live_client.get(url)  # adds the ApiKey header for Stash
         if r.status_code != 200:
             return Response(status_code=r.status_code)
         ct = r.headers.get("content-type", "image/jpeg")
@@ -650,7 +639,7 @@ async def endpoint_channel_logo_delete(request: Request):
         return JSONResponse({"ok": True, "removed": True})
     except Exception as exc:
         logger.error(f"LiveTV: logo delete failed for '{tvg_id}': {exc}")
-        return JSONResponse({"error": str(exc)}, status_code=500)
+        return JSONResponse({"error": redact(str(exc))}, status_code=500)
 
 
 # ---------------------------------------------------------------------------
@@ -685,7 +674,8 @@ async def endpoint_channel_scenes(request: Request):
             "tags":          s.get("tags", []),
             "has_description": s.get("has_description", False),
             "genre":         _scene_genre(s),
-            "thumb":         _stash_screenshot_url(s["id"]),
+            # Proxy route, not the Stash URL: this JSON is rendered in the browser.
+            "thumb":         f"/api/livetv/scene/{s['id']}/screenshot",
         })
     return JSONResponse({"scenes": result})
 

@@ -15,6 +15,7 @@ except ImportError:
 import config
 from api.live_tv_data import _next_scheduled_segment_after, _upcoming_scheduled_segments
 from core.hw_encoder import resolve_h264_encoder
+from core.redact import ffmpeg_stash_input, open_redacting_log, redact
 from core.vertical import redact_apikey, vdebug
 
 logger = logging.getLogger(__name__)
@@ -41,6 +42,11 @@ async def _iter_stderr_lines(stream: asyncio.StreamReader):
     limit, readline() raises, the drain task dies, and once the OS stderr pipe
     fills FFmpeg blocks on its next stderr write — stalling the whole playout.
     Chunk-reading and splitting on both separators avoids both failure modes.
+
+    Every line is passed through `core.redact.redact` before it's yielded:
+    FFmpeg echoes its input URLs and options ("Input #0 ... from 'http://...'"),
+    and every consumer (session log files, the rolling buffer that's dumped to
+    the main log on failure) only ever sees the redacted text.
     """
     pending = b""
     while True:
@@ -52,9 +58,9 @@ async def _iter_stderr_lines(stream: asyncio.StreamReader):
         pending = lines.pop()  # partial tail — completed by the next chunk
         for raw in lines:
             if raw:
-                yield raw.decode(errors="replace")
+                yield redact(raw.decode(errors="replace"))
     if pending:
-        yield pending.decode(errors="replace")
+        yield redact(pending.decode(errors="replace"))
 class _FFmpegChannelManager:
     """One FFmpeg HLS process per active channel, started on first play request.
 
@@ -107,7 +113,7 @@ class _FFmpegChannelManager:
                     os.rename(path, old)
             except OSError:
                 pass
-            return open(path, "a", encoding="utf-8", errors="replace")
+            return open_redacting_log(path)
         except Exception as exc:
             logger.warning(f"LiveTV FFmpeg: could not open log file for {cid!r}: {exc}")
             return None
@@ -304,7 +310,7 @@ class _FFmpegChannelManager:
             f"LiveTV FFmpeg: launching channel {cid!r} — pipe-based playout, "
             f"initial seek={seek:.1f}s encoder={enc.codec}"
         )
-        logger.debug(f"LiveTV FFmpeg master cmd: {' '.join(master_cmd)}")
+        logger.debug(f"LiveTV FFmpeg master cmd: {redact_apikey(' '.join(master_cmd))}")
 
         # Per-channel session log.  Opened BEFORE the master so we can also
         # route sub-FFmpeg stderr through the same file (sub stderr lines get
@@ -318,7 +324,7 @@ class _FFmpegChannelManager:
                     f"\n===== FFmpeg session start {ts} | channel={cid} "
                     f"backend={backend.kind} seek={seek:.1f}s =====\n"
                 )
-                fh.write(f"master cmd: {' '.join(master_cmd)}\n")
+                fh.write(f"master cmd: {redact_apikey(' '.join(master_cmd))}\n")
                 fh.flush()
             except Exception:
                 pass
@@ -427,7 +433,6 @@ class _FFmpegChannelManager:
             return
 
         stash_base = config.get_stash_base()
-        api_key    = getattr(config, "STASH_API_KEY", "")
         ffmpeg_bin = getattr(config, "FFMPEG_PATH", "ffmpeg")
 
         # consumed_until tracks how far into the wall-clock schedule we've
@@ -486,7 +491,7 @@ class _FFmpegChannelManager:
                 )
                 ok = await self._feed_one_scene(
                     cid, scene_id, backend,
-                    stash_base, api_key, ffmpeg_bin, scene_seek, scene_dur,
+                    stash_base, ffmpeg_bin, scene_seek, scene_dur,
                 )
                 logger.info(
                     f"LiveTV feeder: channel {cid!r} scene id={scene_id} "
@@ -749,7 +754,7 @@ class _FFmpegChannelManager:
 
     async def _feed_one_scene(self, cid: str, scene_id: str,
                                backend: "_PipeBackend",
-                               stash_base: str, api_key: str,
+                               stash_base: str,
                                ffmpeg_bin: str, scene_seek: float,
                                scene_dur: float = 0.0) -> bool:
         """Spawn TWO sub-FFmpegs per scene — one for raw video, one for raw
@@ -770,9 +775,9 @@ class _FFmpegChannelManager:
         bandwidth cost on a LAN; Stash itself serves seekable mp4).  Both
         sub processes are waited on; the function returns when both exit.
         """
+        # Key-free URL; the Stash key goes in an -headers "ApiKey: ..." input option.
         url = f"{stash_base}/scene/{scene_id}/stream"
-        if api_key:
-            url += f"?apikey={api_key}"
+        stash_input = ffmpeg_stash_input(url)
         sub_out_v, sub_out_a = backend.sub_outputs()
 
         common_pre = [
@@ -795,15 +800,7 @@ class _FFmpegChannelManager:
             seek_args = ["-ss", f"{scene_seek:.3f}"]
 
         video_cmd = common_pre + seek_args + [
-            "-i", url,
-            "-map", "0:v:0",
-            "-vn", "-sn",  # drop audio+subs at demux level for this process
-            "-an",  # belt and braces — no audio output stream
-            # ↑ -an conflicts with -vn semantically; remove -vn here.
-        ]
-        # Build the video sub cleanly to avoid the silly flag combo above.
-        video_cmd = common_pre + seek_args + [
-            "-i", url,
+            *stash_input,
             "-map", "0:v:0",
             "-an", "-sn",
             "-vf",
@@ -816,7 +813,7 @@ class _FFmpegChannelManager:
             sub_out_v,
         ]
         audio_cmd = common_pre + seek_args + [
-            "-i", url,
+            *stash_input,
             # '?' makes audio optional so a silent source doesn't fail —
             # if there's no audio stream this sub will exit immediately
             # and the master's audio input will simply see nothing this

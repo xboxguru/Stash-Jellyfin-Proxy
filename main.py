@@ -150,6 +150,13 @@ for _h in logging.root.handlers:
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
+# Secret redaction on every handler (stdout → docker logs, and the rotating log
+# file): masks apikey=/api_key=/token params, ApiKey:/X-Emby-Token: header values
+# and literal STASH_API_KEY / PROXY_API_KEY / SJS_PASSWORD values in messages and
+# tracebacks.  Handler-level, so it covers every logger that propagates to root.
+from core.redact import install_log_redaction
+install_log_redaction()
+
 logger = logging.getLogger("proxy_main")
 
 def log_security_posture():
@@ -294,8 +301,15 @@ async def continuous_preheater():
 async def run_server():
     hypercorn_config = Config()
     hypercorn_config.bind = [f"{config.PROXY_BIND}:{config.PROXY_PORT}"]
-    hypercorn_config.graceful_timeout = 3.0 
-    
+    hypercorn_config.graceful_timeout = 3.0
+    # Hand hypercorn our logger *objects*: given the default "-" target it would
+    # attach its own stderr handler to hypercorn.error, bypassing the redacting
+    # root handlers (and double-printing every server error).  As objects they
+    # have no handlers of their own and propagate to root.  No access log: it
+    # would record full request paths including client ?api_key= query strings.
+    hypercorn_config.errorlog = logging.getLogger("hypercorn.error")
+    hypercorn_config.accesslog = None
+
     if hasattr(config, "UI_PORT") and config.UI_PORT != config.PROXY_PORT:
         hypercorn_config.bind.append(f"{config.PROXY_BIND}:{config.UI_PORT}")
     
@@ -337,6 +351,10 @@ async def run_server():
             except Exception as e:
                 logger.error(f"Watch-for-restart encountered an error: {e}")
             await asyncio.sleep(60)
+
+    # Re-run now that every module (and any library) has created its loggers, so
+    # a per-module logger that grew its own handler is covered too.
+    install_log_redaction()
 
     watch_task = asyncio.create_task(watch_for_restart())
     prune_task = asyncio.create_task(background_pruner())

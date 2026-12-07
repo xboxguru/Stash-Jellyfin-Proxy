@@ -248,12 +248,12 @@ async def redirect_to_composite(raw_item_id: str, request: Request) -> Response:
     ok = await _vertical_manager.ensure(session_id, scene, seek)
     if not ok:
         # Compositor unavailable — fall through to a normal scene stream so the
-        # client still plays something (single-video fallback).
-        stash_base = config.get_stash_base()
-        apikey = getattr(config, "STASH_API_KEY", "")
-        url = f"{stash_base}/scene/{raw_id}/stream" + (f"?apikey={apikey}" if apikey else "")
-        logger.info(f"Vertical: stream guard for scene {raw_id} — compositor unavailable, redirecting to raw stream")
-        return RedirectResponse(url=url, status_code=302)
+        # client still plays something (single-video fallback).  Proxied rather
+        # than redirected, so the client never sees a Stash URL or key.
+        from api.stream_routes import _stream_passthrough
+        url = f"{config.get_stash_base()}/scene/{raw_id}/stream"
+        logger.info(f"Vertical: stream guard for scene {raw_id} — compositor unavailable, proxying raw stream")
+        return await _stream_passthrough(url, request)
     _vertical_manager.touch(session_id)
     target = f"/vertical/{session_id}/master.m3u8"
     logger.info(f"Vertical: stream guard scene {raw_id} → redirect {target}")

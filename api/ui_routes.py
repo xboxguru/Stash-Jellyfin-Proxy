@@ -8,6 +8,7 @@ from starlette.responses import JSONResponse, HTMLResponse, PlainTextResponse
 from starlette.requests import Request
 from starlette.templating import Jinja2Templates
 import config
+from core.redact import redact
 import state  # Required for IP and Session management
 from core import stash_client
 
@@ -150,7 +151,7 @@ async def api_post_config(request: Request):
         return JSONResponse({"status": "success", "needs_restart": needs_restart})
     except Exception as e:
         logger.error(f"Failed to save config: {e}")
-        return JSONResponse({"status": "error", "message": str(e)}, status_code=500)
+        return JSONResponse({"status": "error", "message": redact(str(e))}, status_code=500)
 
 async def api_get_logs(request: Request):
     """Parses the log file for the UI viewer."""
@@ -171,7 +172,9 @@ async def api_get_logs(request: Request):
                         entries.append({
                             "timestamp": timestamp.strip(),
                             "level": level.strip(),
-                            "message": parts[1].strip()
+                            # Redact on read too: log files written before
+                            # redaction existed may still hold credentials.
+                            "message": redact(parts[1].strip())
                         })
     except Exception as e:
         entries.append({"timestamp": "", "level": "ERROR", "message": f"Log error: {e}"})

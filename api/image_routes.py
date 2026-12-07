@@ -7,13 +7,16 @@ from starlette.background import BackgroundTask
 import config
 from core.jellyfin_mapper import decode_id
 from core.stash_client import call_graphql
+from core.redact import stash_http_client, strip_apikey
 
 logger = logging.getLogger(__name__)
 
 # Single 1x1 invisible blank JPEG for trickplay generation
 BLANK_JPEG = b'\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x01\x00H\x00H\x00\x00\xff\xdb\x00C\x00\x03\x02\x02\x02\x02\x02\x03\x02\x02\x02\x03\x03\x03\x03\x04\x06\x04\x04\x04\x04\x04\x08\x06\x06\x05\x06\t\x08\n\n\t\x08\t\t\n\x0c\x0f\x0c\n\x0b\x0e\x0b\t\t\r\x11\r\x0e\x0f\x10\x10\x11\x10\n\x0c\x12\x13\x12\x10\x13\x0f\x10\x10\x10\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00\xff\xc4\x00\x1f\x00\x00\x01\x05\x01\x01\x01\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\xd2\x8a\x28\xa0\x0f\xff\xd9'
 
-image_client = httpx.AsyncClient(
+# Authenticates to Stash with the ApiKey header, and only to Stash: Tunarr/XMLTV
+# logos fetched through the same client never receive the key.
+image_client = stash_http_client(
     verify=getattr(config, "STASH_VERIFY_TLS", False), 
     timeout=10.0, 
     limits=httpx.Limits(max_keepalive_connections=50, max_connections=100)
@@ -63,11 +66,9 @@ async def endpoint_item_image(request: Request):
     if image_type == "chapter" and item_id.startswith("scene-"):
         raw_scene_id = item_id.replace("scene-", "")
         stash_base = config.get_stash_base()
-        apikey = getattr(config, "STASH_API_KEY", "")
         
         if str(image_index) == "0":
             url = f"{stash_base}/scene/{raw_scene_id}/screenshot"
-            if apikey: url += f"?apikey={apikey}"
             return await _proxy_image(url)
         else:
             query = """query($id: ID!) { findScene(id: $id) { scene_markers { id seconds } } }"""
@@ -80,7 +81,6 @@ async def endpoint_item_image(request: Request):
             if 0 <= idx < len(markers):
                 marker_id = markers[idx]["id"]
                 url = f"{stash_base}/scene/{raw_scene_id}/scene_marker/{marker_id}/screenshot"
-                if apikey: url += f"?apikey={apikey}"
                 return await _proxy_image(url)
                 
             logger.warning(f"Chapter image {image_index} out of bounds for scene {raw_scene_id}")
@@ -98,10 +98,7 @@ async def endpoint_item_image(request: Request):
         if item_id.startswith(prefix):
             raw_id = item_id.replace(prefix, "")
             stash_base = config.get_stash_base()
-            apikey = getattr(config, "STASH_API_KEY", "")
-
             stash_img_url = f"{stash_base}/{stash_route}/{raw_id}/{stash_suffix}"
-            if apikey: stash_img_url += f"?apikey={apikey}"
             return await _proxy_image(stash_img_url)
 
     if any(item_id.startswith(p) for p in ["root-", "tag-", "filter-"]) or item_id == raw_item_id:
@@ -167,10 +164,8 @@ async def endpoint_trickplay_image(request: Request):
         raw_id = decoded_id.replace("scene-", "")
         stash_base = config.get_stash_base()
         url = f"{stash_base}{getattr(config, 'STASH_GRAPHQL_PATH', '/graphql')}"
-        headers = {"Content-Type": "application/json", "Accept": "application/json"}
-        if getattr(config, "STASH_API_KEY", ""): 
-            headers["ApiKey"] = config.STASH_API_KEY
-            
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}  # ApiKey added by image_client
+
         query = """query($id: ID!) { findScene(id: $id) { paths { sprite } } }"""
         stash_sprite_url = None
         
@@ -185,10 +180,8 @@ async def endpoint_trickplay_image(request: Request):
             if stash_sprite_url.startswith("/"):
                 stash_sprite_url = f"{stash_base}{stash_sprite_url}"
                 
-            apikey = getattr(config, "STASH_API_KEY", "")
-            if apikey and "apikey=" not in stash_sprite_url:
-                stash_sprite_url += f"&apikey={apikey}" if "?" in stash_sprite_url else f"?apikey={apikey}"
-
+            # Stash may embed its key in returned paths; fetch with the header instead.
+            stash_sprite_url = strip_apikey(stash_sprite_url)
             return await _proxy_image(stash_sprite_url)
 
         return Response(content=BLANK_JPEG, media_type="image/jpeg")
