@@ -105,5 +105,10 @@ Every setting in the proxy can be configured via Docker environment variables. V
 | `LOG_MAX_SIZE_MB` | `10` | Triggers a file rotation when exceeded. |
 | `LOG_BACKUP_COUNT` | `3` | How many historical log files to retain. |
 
+#### Secrets are not logged
+The proxy sends your Stash API key to Stash only in the `ApiKey` HTTP header, both for its own requests and for the FFmpeg processes behind Live TV and Triptych. The key is no longer put in URLs. As a safety net, every log output masks credentials with `***`: the main log, the console (`docker logs`), the per-session logs in `livetv_ffmpeg/` and `vertical_ffmpeg/`, and uploaded client logs. This covers `apikey=`, `api_key=` and token query parameters, `ApiKey:` and `X-Emby-Token:` header values, and the configured `STASH_API_KEY`, `PROXY_API_KEY` and `SJS_PASSWORD` values. Clients and browsers only ever receive proxy URLs.
+
+> **Upgrading from an earlier version:** log files written by older versions may contain your Stash API key in plain text. These include `stash_jellyfin_proxy.log*` and the files in `livetv_ffmpeg/` and `vertical_ffmpeg/`. Delete them. If those logs were ever shared, posted or otherwise exposed, also generate a new key in Stash (**Settings → Security → API Key**) and enter it in the proxy's settings.
+
 ## Credits
 Originally modified from the Stash-Infuse proxy project to bridge the gap between Stash, linear playout engines, and native mobile clients.

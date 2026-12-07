@@ -2,17 +2,23 @@ import logging
 import time
 from starlette.responses import JSONResponse
 from starlette.requests import Request
-from starlette.background import BackgroundTask, BackgroundTasks
+from starlette.background import BackgroundTasks
 import config
 from core import stash_client
 from core.jellyfin_mapper import decode_id
+from api import handy_controller
 import state
 
 logger = logging.getLogger(__name__)
 
 def _get_client_info(request: Request, user_agent_fallback: str) -> tuple[str, str]:
     """Responsibility: Extract IP and guess the client type from headers."""
-    client_ip = request.headers.get("x-forwarded-for", request.client.host if request.client else "Unknown").split(",")[0].strip()
+    direct_ip = request.client.host if request.client else "Unknown"
+    client_ip = direct_ip
+    if bool(getattr(config, "TRUST_PROXY_HEADERS", False)):
+        trusted_proxy_ips = set(getattr(config, "TRUSTED_PROXY_IPS", []) or [])
+        if not trusted_proxy_ips or direct_ip in trusted_proxy_ips:
+            client_ip = request.headers.get("x-forwarded-for", direct_ip).split(",")[0].strip()
     user_agent = request.headers.get("user-agent", user_agent_fallback)
     known_clients = ["Infuse", "Wholphin", "Findroid", "Fladder", "ErsatzTV", "VLC", "Jellyfin"]
     client_type = next((c for c in known_clients if c in user_agent), user_agent.split("/")[0][:20] if user_agent else "Unknown")
@@ -20,7 +26,7 @@ def _get_client_info(request: Request, user_agent_fallback: str) -> tuple[str, s
 
 def _register_new_stream(session_id: str, item_id: str, title: str, performer: str, runtime_ticks: float, playback_ticks: float, user: str, client_ip: str, client_type: str):
     """Responsibility: Mutate state to register a new stream and update global stats."""
-    logger.info(f"▶️ PLAYBACK STARTED: Session {session_id} for Item {item_id} ({title}) from {client_ip} ({client_type})")
+    logger.debug(f"Playback started: session={session_id} item={item_id} ip={client_ip} client={client_type}")
     
     state.active_streams.append({
         "id": session_id, "item_id": item_id, "title": title, "performer": performer,
@@ -39,7 +45,7 @@ async def endpoint_sessions_playing(request: Request):
         data = await request.json()
         session_id = data.get("PlaySessionId") or data.get("SessionId") or "unknown_session"
         item_id = decode_id(data.get("ItemId") or data.get("Item", {}).get("Id", ""))
-        
+
         playback_ticks = float(data.get("PlaybackPositionTicks") or data.get("PositionTicks") or 0)
         runtime_ticks = float(data.get("RunTimeTicks") or data.get("Item", {}).get("RunTimeTicks") or 0)
         title = data.get("Item", {}).get("Name", "Unknown Scene")
@@ -47,7 +53,8 @@ async def endpoint_sessions_playing(request: Request):
         
         client_ip, client_type = _get_client_info(request, data.get("Client", ""))
         user = data.get("UserId") or getattr(config, "SJS_USER", "Admin") or "Admin"
-        
+
+        scene = None
         if item_id.startswith("scene-"):
             raw_id = item_id.replace("scene-", "")
             scene = await stash_client.get_scene(raw_id)
@@ -70,12 +77,18 @@ async def endpoint_sessions_playing(request: Request):
             logger.debug(f"Stream progress update: {session_id} @ {playback_ticks} ticks")
             stream["last_ticks"] = max(stream.get("last_ticks", 0), playback_ticks)
             stream["last_ping"] = int(time.time())
-            if not stream.get("runtime_ticks") and runtime_ticks > 0: 
+            if not stream.get("runtime_ticks") and runtime_ticks > 0:
                 stream["runtime_ticks"] = runtime_ticks
 
-    except Exception as e: 
+        # Feature 3 — fan out to the Handy controller (best-effort, fire-and-forget; never blocks
+        # this 204 or affects playback). No-op unless ENABLE_HANDY_SYNC and the scene is interactive.
+        handy_controller.notify_playing(
+            session_id, scene, playback_ticks / 10000000.0, bool(data.get("IsPaused", False))
+        )
+
+    except Exception as e:
         logger.error(f"Error parsing playing session: {e}")
-        
+
     return JSONResponse({}, status_code=204)
 
 def _evaluate_playback_action(playback_ticks: float, runtime_ticks: float) -> tuple[bool, float]:
@@ -95,11 +108,14 @@ async def endpoint_sessions_stopped(request: Request):
     try:
         data = await request.json()
         session_id = data.get("PlaySessionId") or data.get("SessionId") or "unknown_session"
-        
+
+        # Feature 3 — stop the Handy and tear down its controller (best-effort, fire-and-forget).
+        handy_controller.notify_stopped(session_id)
+
         if hasattr(state, "active_streams"):
             stream = next((s for s in state.active_streams if s.get("id") == session_id), None)
             if stream:
-                logger.info(f"⏹️ PLAYBACK STOPPED: Session {session_id}")
+                logger.debug(f"Playback stopped: session={session_id}")
                 state.active_streams = [s for s in state.active_streams if s.get("id") != session_id]
                 item_id = decode_id(data.get("ItemId") or data.get("Item", {}).get("Id") or stream.get("item_id", ""))
                 
@@ -126,22 +142,33 @@ async def endpoint_sessions_stopped(request: Request):
 async def _toggle_play_state(request: Request, is_played: bool):
     raw_item_id = request.path_params.get("item_id", "")
     item_id = decode_id(raw_item_id)
-    play_count = 1
-    task = None
-    
+    play_count = 1 if is_played else 0
+    bg_tasks = BackgroundTasks()
+    is_favorite = False
+
     if item_id.startswith("scene-"):
         raw_id = item_id.replace("scene-", "")
-        task = BackgroundTask(stash_client.increment_play_count, raw_id) 
         scene = await stash_client.get_scene(raw_id)
-        if scene: play_count = (scene.get("play_count") or 0) + 1
-        
+        if scene:
+            current_play_count = scene.get("play_count") or 0
+            fav_action = getattr(config, "FAVORITE_ACTION", "o_counter").lower()
+            is_favorite = (scene.get("rating100") or 0) > 0 if fav_action == "rating" else (scene.get("o_counter") or 0) > 0
+            if is_played:
+                play_count = current_play_count + 1
+                bg_tasks.add_task(stash_client.increment_play_count, raw_id)
+            else:
+                play_count = 0
+                bg_tasks.add_task(stash_client.reset_play_count, raw_id)
+                bg_tasks.add_task(stash_client.reset_activity, raw_id)
+
     return JSONResponse({
-        "Played": is_played, 
-        "PlayCount": play_count, 
-        "PlaybackPositionTicks": 0, 
-        "Key": raw_item_id if is_played else item_id, 
+        "IsFavorite": is_favorite,
+        "Played": is_played,
+        "PlayCount": play_count,
+        "PlaybackPositionTicks": 0,
+        "Key": raw_item_id if is_played else item_id,
         "ItemId": raw_item_id
-    }, background=task)
+    }, background=bg_tasks)
 
 async def _toggle_favorite_state(request: Request, is_favorite: bool):
     raw_item_id = request.path_params.get("item_id", "")
@@ -230,11 +257,11 @@ async def prune_and_salvage_zombie_streams():
                         should_mark_played, resume_seconds = _evaluate_playback_action(last_ticks, runtime_ticks)
                         
                         if should_mark_played:
-                            logger.info(f"🧟 Salvaging watch status for crashed stream {s.get('id')}")
+                            logger.debug(f"Salvaging watch status for crashed stream {s.get('id')}")
                             import asyncio
                             asyncio.create_task(stash_client.increment_play_count(raw_id))
                         elif resume_seconds > 0:
-                            logger.info(f"🧟 Salvaging resume point ({resume_seconds}s) for crashed stream {s.get('id')}")
+                            logger.debug(f"Salvaging resume point ({resume_seconds}s) for crashed stream {s.get('id')}")
                             import asyncio
                             asyncio.create_task(stash_client.update_resume_time(raw_id, resume_seconds))
                 except Exception as e:
@@ -244,4 +271,4 @@ async def prune_and_salvage_zombie_streams():
             
     state.active_streams = surviving_streams
     if len(state.active_streams) < original_count:
-        logger.info(f"🧹 Pruned {original_count - len(state.active_streams)} zombie streams from memory.")
+        logger.debug(f"Pruned {original_count - len(state.active_streams)} zombie streams from memory.")

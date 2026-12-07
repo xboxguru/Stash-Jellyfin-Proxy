@@ -18,8 +18,26 @@
             LOG_LEVEL: 'INFO', LOG_DIR: '/config', LOG_FILE: 'stash_jellyfin_proxy.log',
             LOG_MAX_SIZE_MB: 10, LOG_BACKUP_COUNT: 3, BAN_THRESHOLD: 10, BAN_WINDOW_MINUTES: 15,
             BANNED_IPS: '', AUTHENTICATED_IPS: '', CACHE_VERSION: 0,
-            TOP_PLAYED_RETENTION_DAYS: 0, AUTH_IP_TIMEOUT_MINUTES: 60
+            TOP_PLAYED_RETENTION_DAYS: 0, AUTH_IP_TIMEOUT_MINUTES: 60,
+            TRUST_PROXY_HEADERS: false, TRUSTED_PROXY_IPS: '', CORS_ALLOWED_ORIGINS: '',
+            CLIENT_LOG_MAX_BYTES: 1048576, UI_PUBLIC_STATUS_ENDPOINT: false, UI_ALLOWED_IPS: '',
+            UI_CSRF_PROTECTION: true, AUTH_RATE_LIMIT_WINDOW_MINUTES: 15, AUTH_RATE_LIMIT_MAX_ATTEMPTS: 10,
+            ENABLE_LIVE_TV: false, ENABLE_TUNARR: false, TUNER_M3U_URL: '', TUNER_XMLTV_URL: '',
+            ENABLE_STASH_CHANNELS: false,
+            STASH_SCHEDULE_DAYS: 7, STASH_KEEP_DAYS: 2, STASH_CHANNEL_START_NUMBER: 5001,
+            SHORTS_MAX_MINUTES: 5,
+            FFMPEG_PATH: 'ffmpeg', LIVE_TV_IDLE_TIMEOUT: 300,
+            ENABLE_HANDY_SYNC: false, HANDY_SYNC_MODE: 'auto', HANDY_APPLICATION_ID: '',
+            HANDY_HSP_BUFFER_MIN_S: 30, HANDY_HSP_BUFFER_MAX_S: 60, HANDY_HSP_POLL_INTERVAL_S: 15,
+            ENABLE_VERTICAL_MULTI: false, VERTICAL_ASPECT_MIN: 1.3,
+            VERTICAL_IDLE_TIMEOUT: 60, VERTICAL_MAX_SESSIONS: 2, VERTICAL_HWACCEL: 'auto',
+            VERTICAL_READRATE: 0, VERTICAL_SESSION_TTL: 1800, VERTICAL_READY_SEGMENTS: 2,
+            ENABLE_FORCED_TRANSCODE: true
         };
+        // Numeric keys whose value is a float even though their default is an integer
+        // (0), so the parseInt-vs-parseFloat auto-detection below can't tell from
+        // DEFAULTS alone — see the config-submit handler.
+        const FLOAT_KEYS = new Set(['VERTICAL_READRATE']);
 
         let topPlayedData = [];
         let topPlayedLimit = 10;
@@ -67,12 +85,13 @@
         async function showPage(page) {
             state.currentPage = page;
             document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
-            document.querySelector(`[data-page="${page}"]`).classList.add('active');
+            document.querySelector(`[data-page="${page}"]`)?.classList.add('active');
             document.querySelectorAll('.page').forEach(p => p.classList.add('hidden'));
-            document.getElementById(`page-${page}`).classList.remove('hidden');
+            document.getElementById(`page-${page}`)?.classList.remove('hidden');
 
             if (page === 'config') fetchConfig();
             else if (page === 'logs') fetchLogs();
+            else if (page === 'guide') loadGuide();
         }
 
         async function fetchStatus() {
@@ -317,7 +336,7 @@
         async function doLogin() {
             const user = document.getElementById('login-user').value;
             const pass = document.getElementById('login-pass').value;
-            const res = await fetch('/api/login', {
+            const res = await fetch('/api/auth/login', {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json'},
                 body: JSON.stringify({username: user, password: pass})
@@ -329,7 +348,7 @@
         }
 
         async function doLogout() {
-            await fetch('/api/logout', { method: 'POST' });
+            await fetch('/api/auth/logout', { method: 'POST' });
             window.location.reload();
         }
 
@@ -435,14 +454,21 @@
             const data = {};
             
             formData.forEach((value, key) => {
-                if (key === 'TAG_GROUPS' || key === 'LATEST_GROUPS' || key === 'AUTHENTICATED_IPS') {
+                if (key === 'TAG_GROUPS' || key === 'LATEST_GROUPS' || key === 'AUTHENTICATED_IPS' || key === 'UI_ALLOWED_IPS' || key === 'TRUSTED_PROXY_IPS' || key === 'CORS_ALLOWED_ORIGINS') {
                     data[key] = value.split(',').map(s => s.trim()).filter(Boolean);
                 } else if (typeof DEFAULTS[key] === 'number') {
-                    data[key] = value.trim() === '' ? DEFAULTS[key] : parseInt(value);
+                    // Non-integer default (e.g. VERTICAL_ASPECT_MIN 1.3) means the field is a
+                    // float; FLOAT_KEYS covers float fields whose default is an integer (0).
+                    const isFloat = FLOAT_KEYS.has(key) || !Number.isInteger(DEFAULTS[key]);
+                    const parse = isFloat ? parseFloat : parseInt;
+                    data[key] = value.trim() === '' ? DEFAULTS[key] : parse(value);
                 } else data[key] = value.trim() === '' ? DEFAULTS[key] : value;
             });
 
-            document.querySelectorAll('input[type="checkbox"]').forEach(cb => data[cb.name] = cb.checked);
+            // Scope to the config form — a global query also catches unnamed checkboxes
+            // rendered by other UI components (channel-source pickers, guide filters)
+            // and would post them as data[""] = false, which ui_routes rejects.
+            e.target.querySelectorAll('input[type="checkbox"]').forEach(cb => data[cb.name] = cb.checked);
 
             try {
                 const res = await fetch('/api/config', {
@@ -454,6 +480,9 @@
                     const result = await res.json();
                     showToast(result.needs_restart ? 'Saved. Restart required for some changes.' : 'Configuration saved.', 'success');
                     fetchConfig();
+                    const shouldShowGuide = !!(data.ENABLE_LIVE_TV && (data.ENABLE_TUNARR || data.ENABLE_STASH_CHANNELS));
+                    const guideNav = document.getElementById('guide-nav-item');
+                    if (guideNav) guideNav.style.display = shouldShowGuide ? '' : 'none';
                 }
             } catch (e) { showToast('Failed to save', 'error'); }
         });
@@ -482,6 +511,26 @@
                 setTimeout(() => location.reload(), 3000);
             }
         });
+
+        const rebuildBtn = document.getElementById('btn-rebuild-schedule');
+        if (rebuildBtn) {
+            rebuildBtn.addEventListener('click', async () => {
+                if (!confirm('Wipe and regenerate the Stash EPG schedule? This may take a few seconds.')) return;
+                rebuildBtn.disabled = true;
+                rebuildBtn.textContent = 'Rebuilding…';
+                try {
+                    const res = await fetch('/api/livetv/rebuild-schedule', { method: 'POST' });
+                    const data = await res.json();
+                    if (res.ok) showToast(`Schedule rebuilt: ${data.channels} channels, ${data.programs} entries.`, 'success');
+                    else showToast('Rebuild failed: ' + (data.error || res.status), 'error');
+                } catch (err) {
+                    showToast('Error: ' + err.message, 'error');
+                } finally {
+                    rebuildBtn.disabled = false;
+                    rebuildBtn.textContent = 'Regenerate Schedule';
+                }
+            });
+        }
 
         (async () => {
             const res = await fetch('/api/auth/check');
@@ -555,4 +604,1512 @@
         // Add to your existing window.onload or initialize sequence:
         setInterval(fetchSysInfo, 3000); // Update every 3 seconds
         fetchSysInfo(); // Run immediately on load
+
+        // ── TV Guide ──────────────────────────────────────────────────────────
+
+        const GUIDE_PX_PER_MIN = 5;     // 300px per hour
+        const GUIDE_CH_COL_W   = 160;   // channel column width in px
+        const GENRE_CLASS = {
+            'Movie':'gp-movie','Kids':'gp-kids','Sports':'gp-sports','Comedy':'gp-comedy',
+            'Documentary':'gp-documentary','Talk':'gp-talk','Music':'gp-music','News':'gp-news'
+        };
+
+        let _guideDate = null;          // midnight LOCAL time of displayed day (Date object)
+        let _guideData = null;          // last loaded response
+        let _epgModalToken = 0;         // incremented on each openEpgModal to cancel stale responses
+        let _logoModalTvgId = null;
+        let _guideEditMode = false;
+        let _pickerTvgId = null;
+        let _pickerAfterEid = null;
+        let _channelScenesCache = {};
+        let _dragData = null;
+        let _dragCurrentShiftLeft = -1;
+        let _dragInsertAfterEid = null;
+        let _chEditTvgId = null;
+        let _chEditType = 'tag';
+        let _chEditSources = [];
+        let _chEditStashArtTagId = null;
+        let _chAddType = 'tag';
+        let _chAddSources = [];
+        let _tagsCache = null;
+        let _filtersCache = null;
+        let _chDragSrc = null;
+
+        function _guideDateMidnightLocal(d) {
+            // Return a new Date at 00:00:00 in the browser's local timezone.
+            const r = new Date(d);
+            r.setHours(0, 0, 0, 0);
+            return r;
+        }
+
+        function _guideDateLabel(d) {
+            // Human-readable label using local timezone.
+            return d.toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
+        }
+
+        function _guideFormatHour(h) {
+            if (h === 0)  return '12 AM';
+            if (h < 12)   return `${h} AM`;
+            if (h === 12) return '12 PM';
+            return `${h - 12} PM`;
+        }
+
+        async function loadGuide() {
+            if (!_guideDate) {
+                _guideDate = _guideDateMidnightLocal(new Date());
+            }
+
+            const todayLocal = _guideDateMidnightLocal(new Date());
+            const isToday    = _guideDate.getTime() === todayLocal.getTime();
+
+            document.getElementById('guide-date-label').textContent =
+                isToday ? `Today — ${_guideDateLabel(_guideDate)}` : _guideDateLabel(_guideDate);
+
+            document.getElementById('guide-loading').classList.remove('hidden');
+            document.getElementById('guide-empty').classList.add('hidden');
+            document.getElementById('guide-wrapper').innerHTML = '';
+
+            // Send local midnight as a Unix timestamp so the backend uses the same
+            // day boundary as the user's clock, not UTC midnight.
+            const dayTs = Math.floor(_guideDate.getTime() / 1000);
+            try {
+                const res = await fetch(`/api/livetv/guide?ts=${dayTs}`);
+                _guideData = await res.json();
+            } catch (e) {
+                document.getElementById('guide-loading').classList.add('hidden');
+                document.getElementById('guide-empty').textContent = 'Failed to load guide data.';
+                document.getElementById('guide-empty').classList.remove('hidden');
+                return;
+            }
+
+            document.getElementById('guide-loading').classList.add('hidden');
+
+            if (!_guideData.channels || _guideData.channels.length === 0) {
+                document.getElementById('guide-empty').classList.remove('hidden');
+                return;
+            }
+
+            renderGuide(isToday);
+        }
+
+        function renderGuide(isToday) {
+            const wrapper   = document.getElementById('guide-wrapper');
+            const channels  = _guideData.channels;
+            const dayStart  = _guideData.day_start;
+            const totalMins = 24 * 60;
+            const totalW    = totalMins * GUIDE_PX_PER_MIN;   // 7200 px
+            const nowSec    = Date.now() / 1000;
+            const ROW_H     = 80;
+            const RULER_H   = 36;
+
+            // ── Left panel: channel column ────────────────────────────────────
+            // Fixed width, overflow:hidden — JS syncs its scrollTop from the right panel.
+            const sortedChannels = [...channels].sort((a, b) => (Number(a.number) || 0) - (Number(b.number) || 0));
+            let leftHtml = `<div class="guide-corner" style="height:${RULER_H}px;"></div>`;
+            for (const ch of sortedChannels) {
+                const logoHtml = ch.logo_url
+                    ? `<img class="guide-ch-logo" src="${escapeHTML(ch.logo_url)}" alt="" onerror="this.style.display='none'">`
+                    : `<div class="guide-ch-logo-placeholder"></div>`;
+                if (ch.readonly) {
+                    leftHtml += `<div class="guide-channel-cell guide-channel-readonly" style="height:${ROW_H}px;"
+                        data-tvgid="${escapeHTML(ch.tvg_id)}" data-chname="${escapeHTML(ch.name)}">
+                        ${logoHtml}
+                        ${ch.number != null ? `<span class="guide-ch-number">${escapeHTML(String(ch.number))}</span>` : ''}
+                        <span class="guide-ch-name">${escapeHTML(ch.name)}</span>
+                        <span class="guide-ch-ext-badge">External</span>
+                    </div>`;
+                } else {
+                    leftHtml += `<div class="guide-channel-cell" style="height:${ROW_H}px;"
+                        data-tvgid="${escapeHTML(ch.tvg_id)}" data-chname="${escapeHTML(ch.name)}"
+                        draggable="true"
+                        onclick="openChannelEditModal(this)" title="Click to edit channel">
+                        <span class="guide-ch-drag-handle">&#8942;</span>
+                        ${logoHtml}
+                        ${ch.number != null ? `<span class="guide-ch-number">${escapeHTML(String(ch.number))}</span>` : ''}
+                        <span class="guide-ch-name">${escapeHTML(ch.name)}</span>
+                        <span class="guide-ch-edit-hint">&#9998; Edit</span>
+                    </div>`;
+                }
+            }
+            leftHtml += `<div class="guide-add-channel-cell" onclick="openAddChannelModal()">&#43; Add Channel</div>`;
+
+            // ── Right panel: ruler + program rows ─────────────────────────────
+            // overflow:auto in both directions — this is the real scroll container.
+            let rulerHtml = `<div class="guide-ruler" style="width:${totalW}px;position:relative;">`;
+            for (let h = 0; h < 24; h++) {
+                rulerHtml += `<div class="guide-hour-label" style="left:${h * 60 * GUIDE_PX_PER_MIN}px;">${_guideFormatHour(h)}</div>`;
+            }
+            if (isToday) {
+                const nowLeft = Math.round(Math.min(totalMins, Math.max(0, (nowSec - dayStart) / 60)) * GUIDE_PX_PER_MIN);
+                rulerHtml += `<div class="guide-now-line" style="left:${nowLeft}px;"></div>`;
+            }
+            rulerHtml += `</div>`;
+
+            let rowsHtml = '';
+            for (const ch of sortedChannels) {
+                let progsHtml = '';
+                let prevEid = null;
+                let prevRightPx = 0;
+                if (isToday) {
+                    const nowLeft = Math.round(Math.min(totalMins, Math.max(0, (nowSec - dayStart) / 60)) * GUIDE_PX_PER_MIN);
+                    progsHtml += `<div class="guide-now-line" style="left:${nowLeft}px;"></div>`;
+                }
+                const sortedProgs = [...(ch.programs || [])].sort((a, b) => a.start_ts - b.start_ts);
+                let lastProgIsPast = true;
+                for (const prog of sortedProgs) {
+                    const startMin = (prog.start_ts - dayStart) / 60;
+                    const stopMin  = (prog.stop_ts  - dayStart) / 60;
+                    const s = Math.max(0, startMin);
+                    const e = Math.min(totalMins, stopMin);
+                    if (e <= s) continue;
+                    let left  = Math.round(s * GUIDE_PX_PER_MIN);
+                    // 14 = the smallest width .guide-program can actually render at:
+                    // box-sizing:border-box + 1px border ×2 + 6px padding ×2 (see head.html .guide-program).
+                    // Recording a narrower width here would desync data-orig-width from the rendered box.
+                    let width = Math.max(14, Math.round((e - s) * GUIDE_PX_PER_MIN) - 2);
+                    // Push right if it would visually overlap the previous program
+                    if (left < prevRightPx) {
+                        const push = prevRightPx - left;
+                        left += push;
+                        width = Math.max(14, width - push);
+                    }
+                    const isLive = prog.start_ts <= nowSec && prog.stop_ts > nowSec;
+                    const isPast = prog.stop_ts <= nowSec;
+                    // Insert zone only before future programs on editable channels
+                    if (!ch.readonly && prog.start_ts > nowSec) {
+                        progsHtml += `<div class="guide-insert-zone" style="left:${left - 3}px;"
+                            data-tvgid="${escapeHTML(ch.tvg_id)}" data-aftereid="${escapeHTML(prevEid || '')}"
+                            onclick="openInsertModal(this)"><span class="guide-insert-icon">+</span></div>`;
+                    }
+                    // Use data-* so titles are never embedded in JS string literals:
+                    // the browser decodes HTML entities (&#39; → ') before JS sees them.
+                    const clickAttrs = prog.scene_id
+                        ? ` data-scene="${prog.scene_id}" data-title="${escapeHTML(prog.title)}" data-start-ts="${prog.start_ts}" data-stop-ts="${prog.stop_ts}" onclick="openSceneModal(this)"`
+                        : ch.readonly
+                        ? ` data-epg-tvgid="${escapeHTML(ch.tvg_id)}" data-epg-start="${prog.start_ts}" onclick="openEpgModal(this)"`
+                        : (ch.stash_type === 'shorts' || ch.shorts)
+                        ? ` data-shorts-tvgid="${escapeHTML(ch.tvg_id)}" data-block-start="${prog.start_ts}" data-block-stop="${prog.stop_ts}" onclick="openShortsBlockModal(this)"`
+                        : '';
+                    const genreClass = GENRE_CLASS[prog.genre] || '';
+                    const hasDrag = !ch.readonly && !!(prog.scene_id && prog.eid) && !isPast;
+                    progsHtml += `<div class="guide-program${isLive ? ' guide-program-live' : ''}${isPast ? ' guide-program-past' : ''}${genreClass ? ' ' + genreClass : ''}"
+                        style="left:${left}px;width:${width}px;"
+                        data-eid="${escapeHTML(prog.eid || '')}"
+                        data-tvgid="${escapeHTML(ch.tvg_id)}"
+                        data-sceneid="${escapeHTML(prog.scene_id || '')}"
+                        data-orig-left="${left}"
+                        data-orig-width="${width}"
+                        title="${escapeHTML(prog.title)}"
+                        ${hasDrag ? 'draggable="true"' : ''}${clickAttrs}>
+                        ${hasDrag ? '<span class="guide-prog-drag" title="Drag to reorder">&#8942;</span>' : ''}
+                        ${(!ch.readonly && prog.eid && !isPast) ? `<button class="guide-prog-delete" data-eid="${escapeHTML(prog.eid)}" data-tvgid="${escapeHTML(ch.tvg_id)}" onclick="event.stopPropagation();deleteScheduleEntry(this.dataset.tvgid,this.dataset.eid)" title="Remove from schedule">&#10005;</button>` : ''}
+                        <span class="guide-program-title">${escapeHTML(prog.title)}</span>
+                    </div>`;
+                    lastProgIsPast = isPast;
+                    prevEid = prog.eid || null;
+                    prevRightPx = left + width + 2;
+                }
+                // Trailing insert zone after last visible program (editable channels only)
+                if (!ch.readonly && prevEid && !lastProgIsPast) {
+                    progsHtml += `<div class="guide-insert-zone" style="left:${prevRightPx - 3}px;"
+                        data-tvgid="${escapeHTML(ch.tvg_id)}" data-aftereid="${escapeHTML(prevEid)}"
+                        onclick="openInsertModal(this)"><span class="guide-insert-icon">+</span></div>`;
+                }
+                rowsHtml += `<div class="guide-programs-row" style="width:${totalW}px;height:${ROW_H}px;">${progsHtml}</div>`;
+            }
+            // Spacer row matching the left panel's "+ Add Channel" cell (48px), so both
+            // columns are the same height. Without it the right panel can't scroll far
+            // enough to reveal the add-channel cell once the channel list exceeds the
+            // viewport. (The scrollbar-height filler added post-render below keeps the
+            // two panels' max scrollTop identical so they never drift apart.)
+            rowsHtml += `<div class="guide-programs-row guide-programs-row-spacer" style="width:${totalW}px;height:48px;"></div>`;
+
+            wrapper.innerHTML =
+                `<div class="guide-left" id="guide-left">${leftHtml}</div>` +
+                `<div class="guide-right" id="guide-right">${rulerHtml}${rowsHtml}</div>`;
+
+            // Re-apply edit mode class after re-render
+            wrapper.classList.toggle('guide-edit-active', _guideEditMode);
+
+            // Insert zone hover: adjacent programs shrink to make visual room
+            wrapper.querySelectorAll('.guide-insert-zone').forEach(zone => {
+                zone.addEventListener('mouseenter', () => {
+                    if (_dragData) return;
+                    const row = zone.closest('.guide-programs-row');
+                    if (!row) return;
+                    const zonePx = parseInt(zone.style.left); // DOM left (before transform)
+                    // Hover CSS: width:30px, transform:translateX(-15px)
+                    // Visual left  = zonePx - 15  →  clear target with 2px margin = zonePx - 17
+                    // Visual right = zonePx + 15  →  clear target with 2px margin = zonePx + 17
+                    const progs = Array.from(row.querySelectorAll('.guide-program[data-orig-left]'));
+                    const sorted = progs.slice().sort((a, b) => parseInt(a.dataset.origLeft) - parseInt(b.dataset.origLeft));
+                    // zone.style.left = right_prog_left - 3, so right_prog_left = zonePx + 3.
+                    // Filters are mutually exclusive: a program can only satisfy both if origWidth=0 (impossible).
+                    // Using origRight <= zonePx+3 captures programs clamped to 0px gap (no gap to rightProg).
+                    const leftProgs  = sorted.filter(p => parseInt(p.dataset.origLeft) + parseInt(p.dataset.origWidth) <= zonePx + 3).reverse();
+                    const rightProgs = sorted.filter(p => parseInt(p.dataset.origLeft) >= zonePx + 3);
+                    // Smallest width .guide-program can actually render at: box-sizing:border-box
+                    // means width includes 1px border ×2 + 6px padding ×2 = 14px floor (see head.html).
+                    // The browser clamps narrower inline widths to this, so canShrink must use 14, not 4 —
+                    // otherwise the absorber is picked thinking it can shrink more than it physically can.
+                    const MIN_W = 14;
+
+                    // Pixels each side must yield for the expanded zone (visual [zonePx-15, zonePx+15])
+                    // to have 2px clearance at each boundary.
+                    const leftNeed  = leftProgs.length  > 0 ? Math.max(0, (parseInt(leftProgs[0].dataset.origLeft)  + parseInt(leftProgs[0].dataset.origWidth))  - (zonePx - 17)) : 0;
+                    const rightNeed = rightProgs.length > 0 ? Math.max(0, (zonePx + 17) - parseInt(rightProgs[0].dataset.origLeft)) : 0;
+
+                    // Absorber strategy: walk outward from the zone until we find the first program
+                    // with enough spare capacity to absorb the full amount in one shot.
+                    // Smaller programs between the zone and the absorber just slide as a block.
+                    // The absorber itself shrinks; everything past it is untouched.
+                    const applyAbsorber = (progs, need, direction) => {
+                        if (need <= 0 || progs.length === 0) return;
+                        // Find first program that can absorb the full amount
+                        let absIdx = progs.length - 1; // fallback: last program absorbs what it can
+                        for (let i = 0; i < progs.length; i++) {
+                            if (Math.max(0, parseInt(progs[i].dataset.origWidth) - MIN_W) >= need) {
+                                absIdx = i;
+                                break;
+                            }
+                        }
+                        const abs    = progs[absIdx];
+                        const absL   = parseInt(abs.dataset.origLeft);
+                        const absW   = parseInt(abs.dataset.origWidth);
+                        // shrink = how much the absorber's near edge actually moves.
+                        // Non-absorbers must slide by the same amount so inter-program gaps are preserved.
+                        // Using 'need' for non-absorbers when the absorber can only yield 'shrink < need'
+                        // would slide them into the absorber.
+                        const shrink = Math.min(need, Math.max(0, absW - MIN_W));
+                        for (let i = 0; i < absIdx; i++) {
+                            const p = progs[i];
+                            const origL = parseInt(p.dataset.origLeft);
+                            p.style.transition = 'left 0.15s ease';
+                            p.style.left = (origL + direction * shrink) + 'px';
+                        }
+                        // Absorber: shrink from near (zone-facing) edge; far edge stays anchored.
+                        // Left: left edge anchors, right retreats → left stays, width shrinks.
+                        // Right: right edge anchors, left retreats → left moves right by shrink, width shrinks.
+                        abs.style.transition = 'left 0.15s ease, width 0.15s ease';
+                        abs.style.left  = (direction > 0 ? absL + shrink : absL) + 'px';
+                        abs.style.width = (absW - shrink) + 'px';
+                    };
+
+                    applyAbsorber(leftProgs,  leftNeed,  -1); // left side slides left  (direction -1)
+                    applyAbsorber(rightProgs, rightNeed, +1); // right side slides right (direction +1)
+                });
+                zone.addEventListener('mouseleave', () => {
+                    if (_dragData) return;
+                    const row = zone.closest('.guide-programs-row');
+                    if (!row) return;
+                    row.querySelectorAll('.guide-program[data-orig-left]').forEach(p => {
+                        p.style.transition = 'left 0.15s ease, width 0.15s ease';
+                        p.style.left  = p.dataset.origLeft + 'px';
+                        p.style.width = p.dataset.origWidth + 'px';
+                        setTimeout(() => { p.style.transition = ''; }, 160);
+                    });
+                });
+            });
+
+            // Wire drag-and-drop with live visual shift
+            wrapper.querySelectorAll('.guide-program[draggable="true"]').forEach(el => {
+                el.addEventListener('dragstart', e => {
+                    if (!_guideEditMode) { e.preventDefault(); return; }
+                    _dragData = {
+                        tvg_id: el.dataset.tvgid, eid: el.dataset.eid, scene_id: el.dataset.sceneid,
+                        px_width: parseInt(el.dataset.origWidth)
+                    };
+                    el.classList.add('dragging');
+                    wrapper.classList.add('guide-drag-active');
+                    e.dataTransfer.effectAllowed = 'move';
+                });
+                el.addEventListener('dragend', () => {
+                    el.classList.remove('dragging');
+                    wrapper.classList.remove('guide-drag-active');
+                    clearDragShifts();
+                    _dragData = null;
+                    _dragInsertAfterEid = null;
+                });
+                el.addEventListener('dragover', e => {
+                    if (!_guideEditMode || !_dragData || el.dataset.eid === _dragData.eid) return;
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    const rect = el.getBoundingClientRect();
+                    const isLeftHalf  = e.clientX < rect.left + rect.width / 2;
+                    const elOrigLeft  = parseInt(el.dataset.origLeft);
+                    const elOrigWidth = parseInt(el.dataset.origWidth);
+                    const gapLeft = isLeftHalf ? elOrigLeft : elOrigLeft + elOrigWidth + 2;
+                    if (gapLeft !== _dragCurrentShiftLeft) {
+                        _dragCurrentShiftLeft = gapLeft;
+                        _dragInsertAfterEid   = isLeftHalf ? _getPrevEid(el) : el.dataset.eid;
+                        // Reset row positions, then apply new shift (no animation during rapid drag updates)
+                        const row = el.closest('.guide-programs-row');
+                        row.querySelectorAll('.guide-program[data-orig-left]').forEach(p => {
+                            p.style.left = p.dataset.origLeft + 'px';
+                        });
+                        applyDragShift(row, gapLeft);
+                    }
+                });
+                el.addEventListener('drop', e => {
+                    e.preventDefault();
+                    clearDragShifts();
+                    if (!_dragData || !_guideEditMode) return;
+                    const targetTvgId = el.dataset.tvgid;
+                    if (_dragData.tvg_id !== targetTvgId || _dragData.eid === el.dataset.eid) {
+                        _dragData = null;
+                        return;
+                    }
+                    const afterEid = _dragInsertAfterEid;
+                    const { eid: srcEid, scene_id } = _dragData;
+                    _dragData = null;
+                    _dragInsertAfterEid = null;
+                    _dragCurrentShiftLeft = -1;
+                    doReorderDrop(afterEid, srcEid, scene_id, targetTvgId);
+                });
+            });
+
+            // Sync left panel vertical scroll to right panel's vertical scroll.
+            const rightEl = document.getElementById('guide-right');
+            const leftEl  = document.getElementById('guide-left');
+            // The right panel's horizontal scrollbar steals clientHeight, letting it
+            // scroll further than the left panel's max scrollTop — the left would clamp
+            // and the rows drift out of alignment near the bottom. Pad the left column
+            // by the scrollbar height so both panels share the same scroll range.
+            const hScrollbarH = rightEl.offsetHeight - rightEl.clientHeight;
+            if (hScrollbarH > 0) {
+                leftEl.insertAdjacentHTML('beforeend', `<div style="height:${hScrollbarH}px;flex-shrink:0;"></div>`);
+            }
+            rightEl.addEventListener('scroll', () => { leftEl.scrollTop = rightEl.scrollTop; });
+
+            // Wire channel cell drag-to-reorder (edit mode only)
+            leftEl.querySelectorAll('.guide-channel-cell[draggable]').forEach(cell => {
+                cell.addEventListener('dragstart', e => {
+                    if (!_guideEditMode) { e.preventDefault(); return; }
+                    _chDragSrc = cell.dataset.tvgid;
+                    cell.classList.add('ch-dragging');
+                    e.dataTransfer.effectAllowed = 'move';
+                });
+                cell.addEventListener('dragend', () => {
+                    cell.classList.remove('ch-dragging');
+                    leftEl.querySelectorAll('.guide-channel-cell').forEach(c => c.classList.remove('ch-drag-over'));
+                    _chDragSrc = null;
+                });
+                cell.addEventListener('dragover', e => {
+                    if (!_guideEditMode || !_chDragSrc || cell.dataset.tvgid === _chDragSrc) return;
+                    e.preventDefault();
+                    leftEl.querySelectorAll('.guide-channel-cell').forEach(c => c.classList.remove('ch-drag-over'));
+                    cell.classList.add('ch-drag-over');
+                });
+                cell.addEventListener('drop', e => {
+                    e.preventDefault();
+                    leftEl.querySelectorAll('.guide-channel-cell').forEach(c => c.classList.remove('ch-drag-over'));
+                    if (!_chDragSrc || !_guideEditMode || cell.dataset.tvgid === _chDragSrc) return;
+                    const srcId = _chDragSrc;
+                    _chDragSrc = null;
+                    reorderChannel(srcId, cell.dataset.tvgid);
+                });
+            });
+
+            // Scroll to current time, roughly centred in a 4-hour viewport.
+            if (isToday) {
+                const nowMin  = Math.max(0, (nowSec - dayStart) / 60);
+                rightEl.scrollLeft = Math.max(0, nowMin * GUIDE_PX_PER_MIN - 600);
+            }
+        }
+
+        function guideShiftDay(delta) {
+            if (!_guideDate) _guideDate = _guideDateMidnightLocal(new Date());
+            // Add/subtract whole days and re-snap to local midnight (handles DST transitions).
+            const next = new Date(_guideDate);
+            next.setDate(next.getDate() + delta);
+            _guideDate = _guideDateMidnightLocal(next);
+            loadGuide();
+        }
+
+        function guideJumpToNow() {
+            _guideDate = _guideDateMidnightLocal(new Date());
+            loadGuide();
+        }
+
+        // ── Channel edit modal ────────────────────────────────────────────────
+
+        async function openChannelEditModal(el) {
+            const tvgId = el.dataset.tvgid;
+            _chEditTvgId = tvgId;
+            _logoModalTvgId = tvgId;
+            _chEditSources = [];
+            _chEditType = 'tag';
+            _chEditStashArtTagId = null;
+
+            document.getElementById('logo-modal-title').textContent = el.dataset.chname || 'Edit Channel';
+            document.getElementById('ch-edit-name').value = '';
+            document.getElementById('ch-edit-number').value = '';
+            document.getElementById('ch-edit-triptych').checked = false;
+            document.getElementById('ch-edit-triptych-salt').value = '';
+            document.getElementById('ch-edit-shorts').checked = false;
+            document.getElementById('ch-edit-shorts-minutes').value = '';
+            updateTriptychUI();
+            updateShortsUI();
+            document.getElementById('ch-edit-source-search').value = '';
+            document.getElementById('ch-edit-source-list').innerHTML = '<div class="empty-state" style="padding:12px;">Loading…</div>';
+            document.getElementById('ch-edit-source-pills').innerHTML = '';
+            document.getElementById('ch-regen-status').textContent = '';
+            document.getElementById('logo-upload-status').textContent = '';
+            document.getElementById('logo-file-input').value = '';
+            const artSection = document.getElementById('ch-tag-art-section');
+            if (artSection) artSection.style.display = 'none';
+            const regenBtn = document.getElementById('ch-regen-btn');
+            regenBtn.disabled = false;
+            regenBtn.textContent = 'Regenerate Schedule for This Channel';
+            const deleteBtn = document.getElementById('ch-delete-btn');
+            if (deleteBtn) { deleteBtn.dataset.confirming = 'false'; deleteBtn.textContent = 'Delete Channel'; }
+
+            const preview = document.getElementById('logo-modal-preview');
+            const ch = (_guideData && _guideData.channels) ? _guideData.channels.find(c => c.tvg_id === tvgId) : null;
+            if (ch && ch.logo_url) { preview.src = ch.logo_url; preview.style.display = 'block'; }
+            else { preview.src = ''; preview.style.display = 'none'; }
+
+            document.getElementById('logo-modal-overlay').style.display = 'flex';
+
+            try {
+                const res = await fetch('/api/livetv/channels-config');
+                if (res.ok) {
+                    const data = await res.json();
+                    const cfg = (data.channels || []).find(c => c.tvg_id === tvgId);
+                    if (cfg) {
+                        document.getElementById('ch-edit-name').value = cfg.name || '';
+                        document.getElementById('ch-edit-number').value = cfg.number != null ? cfg.number : '';
+                        document.getElementById('ch-edit-triptych').checked = cfg.triptych || false;
+                        document.getElementById('ch-edit-triptych-salt').value = cfg.triptych_salt || '';
+                        document.getElementById('ch-edit-shorts').checked = cfg.shorts || false;
+                        document.getElementById('ch-edit-shorts-minutes').value = cfg.shorts_max_minutes ? cfg.shorts_max_minutes.toString() : '';
+                        updateTriptychUI();
+                        updateShortsUI();
+                        _chEditType = cfg.stash_type || 'tag';
+                        _chEditSources = (cfg.source_ids || []).map(id => ({ id: String(id), name: String(id) }));
+                    }
+                }
+            } catch (e) { /* proceed with empty state */ }
+
+            _setChEditTab(_chEditType);
+            await _loadChEditSources();
+        }
+
+        function updateTriptychUI() {
+            const triptychCheckbox = document.getElementById('ch-edit-triptych');
+            const saltSection = document.getElementById('ch-triptych-salt-section');
+            if (saltSection) {
+                saltSection.style.display = triptychCheckbox.checked ? 'block' : 'none';
+            }
+        }
+
+        function updateShortsUI() {
+            const shortsCheckbox = document.getElementById('ch-edit-shorts');
+            const minutesSection = document.getElementById('ch-edit-shorts-minutes-section');
+            if (minutesSection) {
+                minutesSection.style.display = shortsCheckbox.checked ? 'block' : 'none';
+            }
+        }
+
+        function closeLogoModal() {
+            document.getElementById('logo-modal-overlay').style.display = 'none';
+            _chEditTvgId = null;
+            _logoModalTvgId = null;
+        }
+
+        function previewLogoFile(input) {
+            const preview = document.getElementById('logo-modal-preview');
+            if (input.files && input.files[0]) {
+                const reader = new FileReader();
+                reader.onload = e => { preview.src = e.target.result; preview.style.display = 'block'; };
+                reader.readAsDataURL(input.files[0]);
+            }
+        }
+
+        async function clearLogo() {
+            if (!_logoModalTvgId) return;
+            if (!confirm('Remove custom logo and revert to default art?')) return;
+            try {
+                const res = await fetch(`/api/livetv/channel-logo/${_logoModalTvgId}`, { method: 'DELETE' });
+                if (res.ok) {
+                    showToast('Custom logo cleared', 'success');
+                    closeLogoModal();
+                    loadGuide();
+                } else {
+                    showToast('Clear failed', 'error');
+                }
+            } catch (e) {
+                showToast('Network error', 'error');
+            }
+        }
+
+        // ── Channel edit modal helpers ────────────────────────────────────────
+
+        async function _loadTagsCache() {
+            if (_tagsCache) return _tagsCache;
+            const res = await fetch('/api/livetv/stash-tags');
+            if (!res.ok) return [];
+            _tagsCache = (await res.json()).tags || [];
+            return _tagsCache;
+        }
+
+        async function _loadFiltersCache() {
+            if (_filtersCache) return _filtersCache;
+            const res = await fetch('/api/livetv/stash-filters');
+            if (!res.ok) return [];
+            _filtersCache = (await res.json()).filters || [];
+            return _filtersCache;
+        }
+
+        let _performersCache = null;
+        async function _loadPerformersCache() {
+            if (_performersCache) return _performersCache;
+            const res = await fetch('/api/livetv/stash-performers');
+            if (!res.ok) return [];
+            _performersCache = (await res.json()).performers || [];
+            return _performersCache;
+        }
+
+        function _setChEditTab(type) {
+            _chEditType = type;
+            document.getElementById('ch-edit-tab-tag').classList.toggle('active', type === 'tag');
+            document.getElementById('ch-edit-tab-filter').classList.toggle('active', type === 'filter');
+            document.getElementById('ch-edit-tab-performer').classList.toggle('active', type === 'performer');
+        }
+
+        function switchChEditTab(type) {
+            if (type === _chEditType) return;
+            _chEditSources = [];
+            _chEditStashArtTagId = null;
+            _setChEditTab(type);
+            document.getElementById('ch-edit-source-search').value = '';
+            _loadChEditSources();
+        }
+
+        async function _loadChEditSources() {
+            const list = document.getElementById('ch-edit-source-list');
+            list.innerHTML = '<div class="empty-state" style="padding:12px;">Loading…</div>';
+            try {
+                let items;
+                if (_chEditType === 'tag') {
+                    items = await _loadTagsCache();
+                } else if (_chEditType === 'filter') {
+                    items = await _loadFiltersCache();
+                } else if (_chEditType === 'performer') {
+                    items = await _loadPerformersCache();
+                } else {
+                    items = [];
+                }
+                // Resolve placeholder names for pre-selected source IDs
+                _chEditSources = _chEditSources.map(s => {
+                    const found = items.find(i => String(i.id) === s.id);
+                    return found ? { id: String(found.id), name: found.name } : s;
+                });
+                renderChEditSourceList();
+                _renderChEditPills();
+                _renderTagArtPicker();
+            } catch (e) {
+                list.innerHTML = '<div class="empty-state" style="padding:12px;">Failed to load.</div>';
+            }
+        }
+
+        async function renderChEditSourceList() {
+            const search = (document.getElementById('ch-edit-source-search').value || '').toLowerCase();
+            const list = document.getElementById('ch-edit-source-list');
+            try {
+                let items;
+                if (_chEditType === 'tag') {
+                    items = await _loadTagsCache();
+                } else if (_chEditType === 'filter') {
+                    items = await _loadFiltersCache();
+                } else if (_chEditType === 'performer') {
+                    items = await _loadPerformersCache();
+                } else {
+                    items = [];
+                }
+                const filtered = search ? items.filter(i => i.name.toLowerCase().includes(search)) : items;
+                if (!filtered.length) { list.innerHTML = '<div class="empty-state" style="padding:12px;">No results.</div>'; return; }
+                // Selected items first, then alphabetical within each group
+                const sorted = [...filtered].sort((a, b) => {
+                    const asel = _chEditSources.some(s => s.id === String(a.id));
+                    const bsel = _chEditSources.some(s => s.id === String(b.id));
+                    if (asel !== bsel) return asel ? -1 : 1;
+                    return a.name.localeCompare(b.name);
+                });
+                list.innerHTML = sorted.map(i => {
+                    const sid = String(i.id);
+                    const sel = _chEditSources.some(s => s.id === sid);
+                    return `<div class="ch-source-item${sel ? ' selected' : ''}" onclick="toggleChEditSource('${escapeHTML(sid)}','${escapeHTML(i.name)}')">
+                        <input type="checkbox"${sel ? ' checked' : ''}>
+                        <span>${escapeHTML(i.name)}</span>
+                    </div>`;
+                }).join('');
+            } catch (e) {}
+        }
+
+        function toggleChEditSource(id, name) {
+            const idx = _chEditSources.findIndex(s => s.id === id);
+            if (idx >= 0) _chEditSources.splice(idx, 1);
+            else _chEditSources.push({ id, name });
+            renderChEditSourceList();
+            _renderChEditPills();
+            _renderTagArtPicker();
+        }
+
+        function _renderChEditPills() {
+            document.getElementById('ch-edit-source-pills').innerHTML = _chEditSources.map(s =>
+                `<span class="ch-source-pill">${escapeHTML(s.name)}<button class="ch-source-pill-x" onclick="toggleChEditSource('${escapeHTML(s.id)}','${escapeHTML(s.name)}')">&times;</button></span>`
+            ).join('');
+        }
+
+        function _tagArtThumbError(el) {
+            el.remove();
+            const picker = document.getElementById('ch-tag-art-picker');
+            if (picker && picker.childElementCount === 0) {
+                const section = document.getElementById('ch-tag-art-section');
+                if (section) section.style.display = 'none';
+            }
+        }
+
+        function _renderTagArtPicker() {
+            const section = document.getElementById('ch-tag-art-section');
+            const picker  = document.getElementById('ch-tag-art-picker');
+            if (!section || !picker) return;
+            if (_chEditType !== 'tag' || !_chEditSources.length) {
+                section.style.display = 'none';
+                return;
+            }
+            section.style.display = 'block';
+            picker.innerHTML = _chEditSources.map(s =>
+                `<img class="ch-tag-art-thumb${_chEditStashArtTagId === s.id ? ' selected' : ''}"
+                    src="/api/livetv/stash-tag-image/${escapeHTML(s.id)}"
+                    title="${escapeHTML(s.name)}"
+                    onerror="_tagArtThumbError(this)"
+                    onclick="_selectTagArt('${escapeHTML(s.id)}')">`
+            ).join('');
+        }
+
+        function _selectTagArt(tagId) {
+            _chEditStashArtTagId = tagId;
+            document.getElementById('logo-file-input').value = '';
+            // Preview the selected art
+            const preview = document.getElementById('logo-modal-preview');
+            preview.src = `/api/livetv/stash-tag-image/${tagId}`;
+            preview.style.display = 'block';
+            // Update selection highlight
+            document.querySelectorAll('.ch-tag-art-thumb').forEach(el => {
+                el.classList.toggle('selected', el.getAttribute('onclick').includes(`'${tagId}'`));
+            });
+        }
+
+        async function saveChannelEdit() {
+            if (!_chEditTvgId) return;
+            const name   = document.getElementById('ch-edit-name').value.trim();
+            const number = document.getElementById('ch-edit-number').value.trim();
+            if (!name) { showToast('Channel name is required', 'error'); return; }
+            const tvgId = _chEditTvgId;
+            const status = document.getElementById('logo-upload-status');
+
+            // Upload file if one is selected
+            const fileInput = document.getElementById('logo-file-input');
+            if (fileInput.files.length) {
+                status.textContent = 'Uploading art…';
+                status.style.color = 'var(--text-secondary)';
+                const form = new FormData();
+                form.append('file', fileInput.files[0]);
+                try {
+                    const ur = await fetch(`/api/livetv/channel-logo/${encodeURIComponent(tvgId)}`, { method: 'POST', body: form });
+                    if (!ur.ok) {
+                        const ud = await ur.json().catch(() => ({}));
+                        status.textContent = ud.error || 'Art upload failed.';
+                        status.style.color = 'var(--error)';
+                        return;
+                    }
+                } catch (e) {
+                    status.textContent = 'Network error uploading art.';
+                    status.style.color = 'var(--error)';
+                    return;
+                }
+                status.textContent = '';
+            } else if (_chEditStashArtTagId) {
+                // Use selected Stash tag artwork
+                status.textContent = 'Saving tag art…';
+                status.style.color = 'var(--text-secondary)';
+                try {
+                    const ar = await fetch(`/api/livetv/channel-logo/${encodeURIComponent(tvgId)}/from-tag`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ tag_id: _chEditStashArtTagId })
+                    });
+                    if (!ar.ok) {
+                        const ad = await ar.json().catch(() => ({}));
+                        status.textContent = ad.error || 'Failed to save tag art.';
+                        status.style.color = 'var(--error)';
+                        return;
+                    }
+                } catch (e) {
+                    status.textContent = 'Network error saving tag art.';
+                    status.style.color = 'var(--error)';
+                    return;
+                }
+                status.textContent = '';
+            }
+
+            try {
+                const res = await fetch(`/api/livetv/channels-config/${encodeURIComponent(tvgId)}`, {
+                    method: 'PATCH',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        name,
+                        number: number !== '' ? parseInt(number) : null,
+                        stash_type: _chEditType,
+                        source_ids: _chEditSources.map(s => s.id),
+                        triptych: document.getElementById('ch-edit-triptych').checked,
+                        triptych_salt: document.getElementById('ch-edit-triptych-salt').value.trim(),
+                        shorts: document.getElementById('ch-edit-shorts').checked,
+                        shorts_max_minutes: (function() { const val = document.getElementById('ch-edit-shorts-minutes').value.trim(); return val ? parseInt(val) : null; })()
+                    })
+                });
+                if (res.ok) {
+                    showToast('Channel saved', 'success');
+                    closeLogoModal();
+                    loadGuide();
+                } else {
+                    const data = await res.json().catch(() => ({}));
+                    showToast(data.error || 'Save failed', 'error');
+                }
+            } catch (e) { showToast('Network error', 'error'); }
+        }
+
+        function deleteChannel() {
+            const btn = document.getElementById('ch-delete-btn');
+            if (!btn || !_chEditTvgId) return;
+            if (btn.dataset.confirming === 'true') {
+                btn.dataset.confirming = 'false';
+                btn.textContent = 'Delete Channel';
+                fetch(`/api/livetv/channels-config/${encodeURIComponent(_chEditTvgId)}`, { method: 'DELETE' })
+                    .then(res => {
+                        if (res.ok) { showToast('Channel deleted', 'success'); closeLogoModal(); loadGuide(); }
+                        else res.json().catch(() => ({})).then(d => showToast(d.error || 'Delete failed', 'error'));
+                    }).catch(() => showToast('Network error', 'error'));
+            } else {
+                btn.dataset.confirming = 'true';
+                btn.textContent = 'Are you sure?';
+                setTimeout(() => {
+                    if (btn.dataset.confirming === 'true') { btn.dataset.confirming = 'false'; btn.textContent = 'Delete Channel'; }
+                }, 3000);
+            }
+        }
+
+        async function rebuildChannelSchedule() {
+            if (!_chEditTvgId) return;
+            const btn = document.getElementById('ch-regen-btn');
+            const statusEl = document.getElementById('ch-regen-status');
+            btn.disabled = true;
+            btn.textContent = 'Rebuilding…';
+            statusEl.textContent = '';
+            statusEl.style.color = 'var(--text-secondary)';
+            try {
+                const res = await fetch(`/api/livetv/channels-config/${encodeURIComponent(_chEditTvgId)}/rebuild`, { method: 'POST' });
+                const data = await res.json().catch(() => ({}));
+                if (res.ok) {
+                    statusEl.textContent = `Done — ${data.programs || 0} programs scheduled.`;
+                    statusEl.style.color = 'var(--success)';
+                } else {
+                    statusEl.textContent = data.error || 'Rebuild failed.';
+                    statusEl.style.color = 'var(--error)';
+                }
+            } catch (e) {
+                statusEl.textContent = 'Network error.';
+                statusEl.style.color = 'var(--error)';
+            } finally {
+                btn.disabled = false;
+                btn.textContent = 'Regenerate Schedule for This Channel';
+            }
+        }
+
+        // ── Add channel modal ─────────────────────────────────────────────────
+
+        function openAddChannelModal() {
+            _chAddType = 'tag';
+            _chAddSources = [];
+            document.getElementById('add-ch-tab-tag').classList.add('active');
+            document.getElementById('add-ch-tab-filter').classList.remove('active');
+            document.getElementById('add-ch-source-search').value = '';
+            document.getElementById('add-ch-source-list').innerHTML = '<div class="empty-state" style="padding:12px;">Loading…</div>';
+            document.getElementById('add-ch-source-pills').innerHTML = '';
+            document.getElementById('add-ch-name').value = '';
+            document.getElementById('add-ch-number').value = '';
+            document.getElementById('add-ch-triptych').checked = false;
+            document.getElementById('add-ch-triptych-salt').value = '';
+            document.getElementById('add-ch-shorts').checked = false;
+            document.getElementById('add-ch-shorts-minutes').value = '';
+            updateAddChTriptychUI();
+            updateAddChShortsUI();
+            document.getElementById('add-ch-status').textContent = '';
+            document.getElementById('add-ch-overlay').style.display = 'flex';
+            _loadAddChSources();
+        }
+
+        function closeAddChannelModal() {
+            document.getElementById('add-ch-overlay').style.display = 'none';
+            _chAddSources = [];
+        }
+
+        function switchAddChTab(type) {
+            if (type === _chAddType) return;
+            _chAddSources = [];
+            _chAddType = type;
+            document.getElementById('add-ch-tab-tag').classList.toggle('active', type === 'tag');
+            document.getElementById('add-ch-tab-filter').classList.toggle('active', type === 'filter');
+            document.getElementById('add-ch-tab-performer').classList.toggle('active', type === 'performer');
+            document.getElementById('add-ch-source-search').value = '';
+            _loadAddChSources();
+            _renderAddChPills();
+        }
+
+        async function _loadAddChSources() {
+            try {
+                if (_chAddType === 'tag') {
+                    await _loadTagsCache();
+                } else if (_chAddType === 'filter') {
+                    await _loadFiltersCache();
+                } else if (_chAddType === 'performer') {
+                    await _loadPerformersCache();
+                }
+                renderAddChSourceList();
+            } catch (e) {
+                document.getElementById('add-ch-source-list').innerHTML = '<div class="empty-state" style="padding:12px;">Failed to load.</div>';
+            }
+        }
+
+        async function renderAddChSourceList() {
+            const search = (document.getElementById('add-ch-source-search').value || '').toLowerCase();
+            const list = document.getElementById('add-ch-source-list');
+            try {
+                let items;
+                if (_chAddType === 'tag') {
+                    items = await _loadTagsCache();
+                } else if (_chAddType === 'filter') {
+                    items = await _loadFiltersCache();
+                } else if (_chAddType === 'performer') {
+                    items = await _loadPerformersCache();
+                } else {
+                    items = [];
+                }
+                const filtered = search ? items.filter(i => i.name.toLowerCase().includes(search)) : items;
+                if (!filtered.length) { list.innerHTML = '<div class="empty-state" style="padding:12px;">No results.</div>'; return; }
+                // Selected items first, then alphabetical within each group
+                const sorted = [...filtered].sort((a, b) => {
+                    const asel = _chAddSources.some(s => s.id === String(a.id));
+                    const bsel = _chAddSources.some(s => s.id === String(b.id));
+                    if (asel !== bsel) return asel ? -1 : 1;
+                    return a.name.localeCompare(b.name);
+                });
+                list.innerHTML = sorted.map(i => {
+                    const sid = String(i.id);
+                    const sel = _chAddSources.some(s => s.id === sid);
+                    return `<div class="ch-source-item${sel ? ' selected' : ''}" onclick="toggleAddChSource('${escapeHTML(sid)}','${escapeHTML(i.name)}')">
+                        <input type="checkbox"${sel ? ' checked' : ''}>
+                        <span>${escapeHTML(i.name)}</span>
+                    </div>`;
+                }).join('');
+            } catch (e) {}
+        }
+
+        function toggleAddChSource(id, name) {
+            const idx = _chAddSources.findIndex(s => s.id === id);
+            if (idx >= 0) {
+                _chAddSources.splice(idx, 1);
+            } else {
+                _chAddSources.push({ id, name });
+                const nameEl = document.getElementById('add-ch-name');
+                if (!nameEl.value && _chAddSources.length === 1) nameEl.value = name;
+            }
+            renderAddChSourceList();
+            _renderAddChPills();
+        }
+
+        function _renderAddChPills() {
+            document.getElementById('add-ch-source-pills').innerHTML = _chAddSources.map(s =>
+                `<span class="ch-source-pill">${escapeHTML(s.name)}<button class="ch-source-pill-x" onclick="toggleAddChSource('${escapeHTML(s.id)}','${escapeHTML(s.name)}')">&times;</button></span>`
+            ).join('');
+        }
+
+        function updateAddChTriptychUI() {
+            const triptychCheckbox = document.getElementById('add-ch-triptych');
+            const saltSection = document.getElementById('add-ch-triptych-salt-section');
+            if (saltSection) {
+                saltSection.style.display = triptychCheckbox.checked ? 'block' : 'none';
+            }
+        }
+
+        function updateAddChShortsUI() {
+            const shortsCheckbox = document.getElementById('add-ch-shorts');
+            const minutesSection = document.getElementById('add-ch-shorts-minutes-section');
+            if (minutesSection) {
+                minutesSection.style.display = shortsCheckbox.checked ? 'block' : 'none';
+            }
+        }
+
+        async function saveNewChannel() {
+            const statusEl = document.getElementById('add-ch-status');
+            const name   = document.getElementById('add-ch-name').value.trim();
+            const number = document.getElementById('add-ch-number').value.trim();
+            const isTriptych = document.getElementById('add-ch-triptych').checked;
+            const isShorts = document.getElementById('add-ch-shorts').checked;
+            if (!name) { statusEl.textContent = 'Channel name is required.'; statusEl.style.color = 'var(--error)'; return; }
+            if (!isTriptych && !isShorts && !_chAddSources.length) { statusEl.textContent = 'Select at least one source (or enable Triptych/Shorts).'; statusEl.style.color = 'var(--error)'; return; }
+            statusEl.textContent = 'Creating…';
+            statusEl.style.color = 'var(--text-secondary)';
+            try {
+                const res = await fetch('/api/livetv/channels-config', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ name, number: number !== '' ? parseInt(number) : null, stash_type: _chAddType, source_ids: _chAddSources.map(s => s.id), triptych: isTriptych, triptych_salt: document.getElementById('add-ch-triptych-salt').value.trim(), shorts: isShorts, shorts_max_minutes: (function() { const val = document.getElementById('add-ch-shorts-minutes').value.trim(); return val ? parseInt(val) : null; })() })
+                });
+                const data = await res.json().catch(() => ({}));
+                if (res.ok) {
+                    showToast('Channel created — schedule building in background', 'success');
+                    closeAddChannelModal();
+                    loadGuide();
+                } else {
+                    statusEl.textContent = data.error || 'Create failed.';
+                    statusEl.style.color = 'var(--error)';
+                }
+            } catch (e) { statusEl.textContent = 'Network error.'; statusEl.style.color = 'var(--error)'; }
+        }
+
+        // ── Channel reorder ───────────────────────────────────────────────────
+
+        async function reorderChannel(srcId, targetId) {
+            const cells = Array.from(document.querySelectorAll('#guide-left .guide-channel-cell[data-tvgid]'));
+            const ordered = cells.map(c => c.dataset.tvgid);
+            const srcIdx = ordered.indexOf(srcId);
+            const tgtIdx = ordered.indexOf(targetId);
+            if (srcIdx < 0 || tgtIdx < 0 || srcIdx === tgtIdx) return;
+            // Always insert BEFORE the target (drop-into-gap model):
+            // after removing src, target shifts left by 1 if src was above it.
+            ordered.splice(srcIdx, 1);
+            const insertIdx = srcIdx < tgtIdx ? tgtIdx - 1 : tgtIdx;
+            ordered.splice(insertIdx, 0, srcId);
+            try {
+                const res = await fetch('/api/livetv/channels-config/reorder', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ order: ordered, src_id: srcId })
+                });
+                if (res.ok) loadGuide();
+                else showToast('Reorder failed', 'error');
+            } catch (e) { showToast('Network error', 'error'); }
+        }
+
+        // ── Schedule editor ───────────────────────────────────────────────────
+
+        function toggleGuideEdit() {
+            _guideEditMode = !_guideEditMode;
+            document.getElementById('guide-edit-btn').classList.toggle('active', _guideEditMode);
+            const wrapper = document.getElementById('guide-wrapper');
+            if (wrapper) wrapper.classList.toggle('guide-edit-active', _guideEditMode);
+        }
+
+        async function deleteScheduleEntry(tvg_id, eid) {
+            if (!confirm('Remove this scene from the schedule?')) return;
+            try {
+                const res = await fetch(`/api/livetv/schedule/${encodeURIComponent(tvg_id)}/${eid}`, { method: 'DELETE' });
+                if (res.ok) {
+                    showToast('Scene removed', 'success');
+                    loadGuide();
+                } else {
+                    const data = await res.json().catch(() => ({}));
+                    showToast(data.error || 'Delete failed', 'error');
+                }
+            } catch (e) {
+                showToast('Network error', 'error');
+            }
+        }
+
+        async function doReorderDrop(afterEid, srcEid, scene_id, tvg_id) {
+            try {
+                const delRes = await fetch(`/api/livetv/schedule/${encodeURIComponent(tvg_id)}/${srcEid}`, { method: 'DELETE' });
+                if (!delRes.ok) { showToast('Move failed', 'error'); loadGuide(); return; }
+                const insRes = await fetch(`/api/livetv/schedule/${encodeURIComponent(tvg_id)}/insert`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ after_eid: afterEid, scene_id })
+                });
+                if (!insRes.ok) showToast('Move partially failed', 'error');
+                loadGuide();
+            } catch (e) {
+                showToast('Network error', 'error');
+                loadGuide();
+            }
+        }
+
+        function applyDragShift(row, gapLeft) {
+            if (!_dragData) return;
+            const shiftAmt = _dragData.px_width + 2;
+            row.querySelectorAll('.guide-program[data-orig-left]:not(.dragging)').forEach(p => {
+                if (parseInt(p.dataset.origLeft) >= gapLeft)
+                    p.style.left = (parseInt(p.dataset.origLeft) + shiftAmt) + 'px';
+            });
+        }
+
+        function clearDragShifts() {
+            _dragCurrentShiftLeft = -1;
+            document.querySelectorAll('.guide-program[data-orig-left]').forEach(p => {
+                p.style.left = p.dataset.origLeft + 'px';
+            });
+        }
+
+        function _getPrevEid(el) {
+            const row = el.closest('.guide-programs-row');
+            if (!row) return null;
+            const elOrigLeft = parseInt(el.dataset.origLeft);
+            let prevEid = null, prevLeft = -1;
+            row.querySelectorAll('.guide-program[data-orig-left]:not(.dragging)').forEach(p => {
+                const pLeft = parseInt(p.dataset.origLeft);
+                if (pLeft < elOrigLeft && pLeft > prevLeft) {
+                    prevLeft = pLeft;
+                    prevEid  = p.dataset.eid || null;
+                }
+            });
+            return prevEid;
+        }
+
+        function openInsertModal(el) {
+            if (!_guideEditMode) return;
+            _pickerTvgId    = el.dataset.tvgid;
+            _pickerAfterEid = el.dataset.aftereid || null;
+            document.getElementById('picker-filter-title').value = '';
+            document.getElementById('picker-filter-tags').value = '';
+            document.getElementById('picker-filter-organized').checked = false;
+            document.getElementById('picker-filter-enjoyed').checked = false;
+            document.getElementById('picker-modal-overlay').style.display = 'flex';
+            loadChannelScenes(_pickerTvgId);
+        }
+
+        function closeInsertModal() {
+            document.getElementById('picker-modal-overlay').style.display = 'none';
+            _pickerTvgId    = null;
+            _pickerAfterEid = null;
+        }
+
+        async function loadChannelScenes(tvg_id) {
+            const listEl = document.getElementById('picker-scene-list');
+            if (_channelScenesCache[tvg_id]) {
+                renderPickerScenes();
+                return;
+            }
+            listEl.innerHTML = '<div class="empty-state">Loading&hellip;</div>';
+            try {
+                const res = await fetch(`/api/livetv/channel-scenes/${encodeURIComponent(tvg_id)}`);
+                if (!res.ok) throw new Error(res.status);
+                const data = await res.json();
+                _channelScenesCache[tvg_id] = data.scenes || [];
+                renderPickerScenes();
+            } catch (e) {
+                listEl.innerHTML = '<div class="empty-state">Failed to load scenes.</div>';
+            }
+        }
+
+        function renderPickerScenes() {
+            const listEl  = document.getElementById('picker-scene-list');
+            const scenes  = _channelScenesCache[_pickerTvgId];
+            if (!scenes) return;
+
+            const titleQ  = document.getElementById('picker-filter-title').value.toLowerCase();
+            const tagsQ   = document.getElementById('picker-filter-tags').value.toLowerCase();
+            const onlyOrg = document.getElementById('picker-filter-organized').checked;
+            const onlyEnj = document.getElementById('picker-filter-enjoyed').checked;
+
+            let filtered = scenes;
+            if (titleQ)  filtered = filtered.filter(s => (s.title || '').toLowerCase().includes(titleQ));
+            if (tagsQ)   filtered = filtered.filter(s => (s.tags || []).some(t => t.toLowerCase().includes(tagsQ)));
+            if (onlyOrg) filtered = filtered.filter(s => s.organized);
+            if (onlyEnj) filtered = filtered.filter(s => (s.o_counter || 0) > 0);
+
+            if (filtered.length === 0) {
+                listEl.innerHTML = '<div class="empty-state">No scenes match the filters.</div>';
+                return;
+            }
+
+            const tvgEscaped = escapeHTML(_pickerTvgId);
+            const eidEscaped = escapeHTML(_pickerAfterEid || '');
+            listEl.innerHTML = filtered.map(s => {
+                const dur      = formatDuration(s.duration_sec);
+                const orgBadge = s.organized ? '<span class="picker-scene-badge picker-badge-org">Org</span>' : '';
+                const enjBadge = (s.o_counter || 0) > 0 ? `<span class="picker-scene-badge picker-badge-enj">O&#215;${s.o_counter}</span>` : '';
+                const idEscaped  = escapeHTML(s.id);
+                const tagsHtml   = (s.tags || []).length > 0
+                    ? `<div class="picker-scene-tags">${s.tags.map(t => `<span class="picker-tag">${escapeHTML(t)}</span>`).join('')}</div>`
+                    : '';
+                return `<div class="picker-scene-item"
+                    data-tvgid="${tvgEscaped}" data-aftereid="${eidEscaped}" data-sceneid="${idEscaped}"
+                    onclick="insertScene(this.dataset.tvgid,this.dataset.aftereid,this.dataset.sceneid)">
+                    ${s.thumb ? `<img class="picker-scene-thumb" src="${escapeHTML(s.thumb)}" alt="" onerror="this.style.display='none'">` : '<div class="picker-thumb-placeholder"></div>'}
+                    <div class="picker-scene-info">
+                        <div class="picker-scene-title">${escapeHTML(s.title || 'Untitled')}</div>
+                        <div class="picker-scene-meta">${escapeHTML(dur)}${orgBadge}${enjBadge}</div>
+                        ${tagsHtml}
+                    </div>
+                </div>`;
+            }).join('');
+        }
+
+        async function insertScene(tvg_id, after_eid, scene_id) {
+            closeInsertModal();
+            try {
+                const res = await fetch(`/api/livetv/schedule/${encodeURIComponent(tvg_id)}/insert`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ after_eid: after_eid || null, scene_id })
+                });
+                if (res.ok) {
+                    showToast('Scene added to schedule', 'success');
+                    _channelScenesCache = {};
+                    loadGuide();
+                } else {
+                    const data = await res.json().catch(() => ({}));
+                    showToast(data.error || 'Insert failed', 'error');
+                }
+            } catch (e) {
+                showToast('Network error', 'error');
+            }
+        }
+
+        // ── Scene detail modal ────────────────────────────────────────────────
+
+        async function openSceneModal(el) {
+            const sceneId  = el.dataset.scene;
+            // dataset.title is the HTML-decoded value — browser converts &#39; → '
+            // before we see it here, so apostrophes are already correct.
+            const title    = el.dataset.title || el.getAttribute('title') || '';
+            const startTs  = parseFloat(el.dataset.startTs  || 0);
+            const stopTs   = parseFloat(el.dataset.stopTs   || 0);
+
+            const overlay = document.getElementById('scene-modal-overlay');
+            overlay.style.display = 'flex';
+
+            document.getElementById('scene-modal-title-el').textContent = title;
+            document.getElementById('scene-modal-studio').textContent = '';
+            document.getElementById('scene-modal-stats').innerHTML = '';
+            document.getElementById('scene-modal-desc').textContent = '';
+            document.getElementById('scene-modal-performers').innerHTML = '';
+            document.getElementById('scene-modal-tags').innerHTML = '';
+            document.getElementById('scene-modal-performers-section').style.display = 'none';
+            document.getElementById('scene-modal-tags-section').style.display = 'none';
+            document.getElementById('scene-modal-desc-section').style.display = 'none';
+
+            // Show scene ID and scheduled time range immediately while the fetch loads
+            const _fmtTime = ts => new Date(ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+            const _schedMeta = () => {
+                const parts = [{ icon: '🎬', text: `Scene #${sceneId}` }];
+                if (startTs && stopTs) {
+                    const dur = Math.round(stopTs - startTs);
+                    parts.push({ icon: '🕐', text: `${_fmtTime(startTs)} – ${_fmtTime(stopTs)} (${formatDuration(dur)})` });
+                }
+                return parts;
+            };
+            document.getElementById('scene-modal-meta').innerHTML = _schedMeta()
+                .map(p => `<span class="scene-modal-meta-item"><span>${p.icon}</span><span>${escapeHTML(String(p.text))}</span></span>`)
+                .join('');
+
+            const poster = document.getElementById('scene-modal-poster');
+            poster.style.display = 'block';
+            poster.src = `/api/livetv/scene/${sceneId}/screenshot`;
+
+            try {
+                const res = await fetch(`/api/livetv/scene/${sceneId}`);
+                const scene = await res.json();
+                if (!res.ok) throw new Error(scene.error || res.status);
+
+                document.getElementById('scene-modal-title-el').textContent = scene.title || title;
+                document.getElementById('scene-modal-studio').textContent = scene.studio || '';
+
+                // Meta row: scene ID · scheduled slot · date · runtime · rating · code
+                const metaParts = [..._schedMeta()];
+                if (scene.date) metaParts.push({ icon: '📅', text: scene.date });
+                if (scene.duration) metaParts.push({ icon: '⏱', text: formatDuration(scene.duration) });
+                if (scene.rating !== null && scene.rating !== undefined && scene.rating > 0) {
+                    metaParts.push({ icon: '⭐', text: `${(scene.rating / 10).toFixed(1)} / 10` });
+                }
+                if (scene.code) metaParts.push({ icon: '#', text: scene.code });
+                document.getElementById('scene-modal-meta').innerHTML = metaParts
+                    .map(p => `<span class="scene-modal-meta-item"><span>${p.icon}</span><span>${escapeHTML(String(p.text))}</span></span>`)
+                    .join('');
+
+                // Stats row
+                const statParts = [];
+                if (scene.play_count > 0) statParts.push(`Plays: <span class="scene-modal-stat-val">${scene.play_count}</span>`);
+                if (scene.o_counter > 0)  statParts.push(`O-Counter: <span class="scene-modal-stat-val">${scene.o_counter}</span>`);
+                if (scene.organized)      statParts.push(`<span class="scene-modal-stat-val" style="color:var(--success)">✓ Organized</span>`);
+                document.getElementById('scene-modal-stats').innerHTML = statParts.join('  ·  ');
+
+                // Description
+                if (scene.details) {
+                    document.getElementById('scene-modal-desc').textContent = scene.details;
+                    document.getElementById('scene-modal-desc-section').style.display = '';
+                }
+
+                // Performers
+                if (scene.performers && scene.performers.length) {
+                    document.getElementById('scene-modal-performers').innerHTML =
+                        scene.performers.map(p => `<span class="scene-pill scene-pill-performer">${escapeHTML(p)}</span>`).join('');
+                    document.getElementById('scene-modal-performers-section').style.display = '';
+                }
+
+                // Tags
+                if (scene.tags && scene.tags.length) {
+                    document.getElementById('scene-modal-tags').innerHTML =
+                        scene.tags.map(t => `<span class="scene-pill">${escapeHTML(t)}</span>`).join('');
+                    document.getElementById('scene-modal-tags-section').style.display = '';
+                }
+
+            } catch (e) {
+                // Keep the scene ID / time row; just note that details failed
+                const errParts = [..._schedMeta(), { icon: '⚠', text: 'Could not load scene details' }];
+                document.getElementById('scene-modal-meta').innerHTML = errParts
+                    .map(p => `<span class="scene-modal-meta-item"><span>${p.icon}</span><span>${escapeHTML(String(p.text))}</span></span>`)
+                    .join('');
+            }
+        }
+
+        function closeSceneModal() {
+            document.getElementById('scene-modal-overlay').style.display = 'none';
+            if (window._shortsModalInterval) {
+                clearInterval(window._shortsModalInterval);
+                window._shortsModalInterval = null;
+            }
+        }
+
+        async function openShortsBlockModal(el) {
+            const tvgId     = el.dataset.shortsTvgid;
+            const blockStart = parseFloat(el.dataset.blockStart);
+            const blockStop  = parseFloat(el.dataset.blockStop);
+            const now        = Date.now() / 1000;
+            const isLive     = now >= blockStart && now < blockStop;
+
+            const overlay  = document.getElementById('scene-modal-overlay');
+            const titleEl  = document.getElementById('scene-modal-title-el');
+            const studioEl = document.getElementById('scene-modal-studio');
+            const metaEl   = document.getElementById('scene-modal-meta');
+            const posterEl = document.getElementById('scene-modal-poster');
+            const statsEl  = document.getElementById('scene-modal-stats');
+            const descSec  = document.getElementById('scene-modal-desc-section');
+            const descEl   = document.getElementById('scene-modal-desc');
+            const perfSec  = document.getElementById('scene-modal-performers-section');
+            const tagsSec  = document.getElementById('scene-modal-tags-section');
+
+            // Reset modal to a clean state
+            posterEl.src = '';
+            posterEl.style.display = 'none';
+            studioEl.textContent = '';
+            metaEl.textContent = '';
+            statsEl.textContent = '';
+            perfSec.style.display = 'none';
+            tagsSec.style.display = 'none';
+            descSec.style.display = '';
+
+            const _ft = ts => new Date(ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+            const _fd = s  => { const m = Math.floor(s / 60), sec = Math.round(s % 60); return `${m}:${sec.toString().padStart(2, '0')}`; };
+
+            titleEl.textContent = 'Shorts';
+            studioEl.textContent = `${_ft(blockStart)} – ${_ft(blockStop)}`;
+            descEl.innerHTML = '<em>Loading&hellip;</em>';
+            overlay.style.display = 'flex';
+
+            // Stop any previous polling
+            if (window._shortsModalInterval) {
+                clearInterval(window._shortsModalInterval);
+                window._shortsModalInterval = null;
+            }
+
+            // Fetch the deterministic block scene list (based on block_start as seed)
+            let scenes = null;
+            try {
+                const r = await fetch(`/api/livetv/shorts-block-preview?ts=${blockStart}&tvg_id=${encodeURIComponent(tvgId)}`);
+                const d = await r.json();
+                scenes = d.scenes || [];
+            } catch (e) {
+                scenes = [];
+            }
+
+            const renderList = (scenes, highlightId) => {
+                if (!scenes || !scenes.length) return '<em>No scenes found.</em>';
+                const nowTs = Date.now() / 1000;
+                let html = '<div style="font-size:13px; line-height:1.7;">';
+                for (const s of scenes) {
+                    const isCur  = highlightId && String(s.id) === String(highlightId);
+                    const isPast = s.stop_ts < nowTs && !isLive;
+                    const timeStr = `${_ft(s.start_ts)}–${_ft(s.stop_ts)}`;
+                    let style = 'padding:3px 8px; margin:1px 0; border-radius:3px;';
+                    if (isCur)       style += ' background:#1e3a1e; border-left:3px solid #4caf50;';
+                    else if (isPast) style += ' opacity:0.55;';
+                    html += `<div style="${style}">${isCur ? '▶ ' : ''}<strong>#${escapeHTML(String(s.id))}</strong> ${escapeHTML(s.title)} <span style="color:#888; font-size:11px;">${timeStr} (${_fd(s.duration_sec)})</span></div>`;
+                }
+                html += '</div>';
+                return html;
+            };
+
+            const refresh = async () => {
+                let nowPlaying = null;
+                let highlightId = null;
+                if (isLive) {
+                    try {
+                        const r = await fetch(`/api/livetv/channel-now?tvg_id=${encodeURIComponent(tvgId)}`);
+                        const d = await r.json();
+                        if (d.active && d.scene_id) {
+                            nowPlaying  = d;
+                            highlightId = String(d.scene_id);
+                        }
+                    } catch (e) { /* ignore */ }
+                }
+
+                let html = '';
+                if (isLive) {
+                    if (nowPlaying) {
+                        const elapsed = nowPlaying.elapsed_sec || 0;
+                        const dur     = nowPlaying.duration_sec || 0;
+                        const pct     = dur > 0 ? Math.min(100, Math.round(elapsed / dur * 100)) : 0;
+                        html += `<div style="margin-bottom:12px; padding:8px 10px; background:#1a2e1a; border:1px solid #4caf50; border-radius:6px;">`;
+                        html += `<div style="font-size:11px; color:#4caf50; font-weight:bold; margin-bottom:4px;">&#9654; NOW PLAYING</div>`;
+                        html += `<div style="font-weight:bold;">#${escapeHTML(String(nowPlaying.scene_id))} ${escapeHTML(nowPlaying.title || '')}</div>`;
+                        html += `<div style="font-size:12px; color:#aaa; margin-top:2px;">${_fd(elapsed)} / ${_fd(dur)} &nbsp;(${pct}%)</div>`;
+                        if (nowPlaying.upcoming && nowPlaying.upcoming.length) {
+                            html += `<div style="font-size:11px; color:#666; margin-top:4px;">Up next: `;
+                            html += nowPlaying.upcoming.slice(0,3).map(u => `#${escapeHTML(String(u.scene_id))} ${escapeHTML(u.title || '')}`).join(' → ');
+                            html += '</div>';
+                        }
+                        html += '</div>';
+                    } else {
+                        html += '<div style="color:#888; font-size:12px; margin-bottom:10px;">Channel not currently streaming.</div>';
+                    }
+                }
+                html += renderList(scenes, highlightId);
+                descEl.innerHTML = html;
+            };
+
+            await refresh();
+
+            if (isLive) {
+                window._shortsModalInterval = setInterval(refresh, 10000);
+            }
+        }
+
+        async function openEpgModal(el) {
+            const token   = ++_epgModalToken;
+            const tvgId   = el.dataset.epgTvgid;
+            const startTs = parseInt(el.dataset.epgStart);
+            const ch   = (_guideData.channels || []).find(c => c.tvg_id === tvgId);
+            const prog = ch ? (ch.programs || []).find(p => p.start_ts === startTs) : null;
+
+            document.getElementById('scene-modal-overlay').style.display = 'flex';
+
+            // Phase 1: show available XMLTV data immediately (no network wait)
+            _fillEpgModalFromXmltv(prog, el.getAttribute('title') || '');
+
+            // Phase 2: try to match the scene in Stash for full metadata
+            if (prog && prog.title) {
+                try {
+                    const params = new URLSearchParams({ title: prog.title });
+                    if (prog.year) params.set('year', prog.year);
+                    const res  = await fetch(`/api/livetv/epg-scene-match?${params}`);
+                    const data = await res.json();
+                    // Abort if user closed/changed modal while request was in flight
+                    if (_epgModalToken !== token) return;
+                    if (res.ok && data.match) _fillEpgModalFromScene(data);
+                } catch (_) {}
+            }
+        }
+
+        function _fillEpgModalFromXmltv(prog, fallbackTitle) {
+            document.getElementById('scene-modal-title-el').textContent = prog ? prog.title : fallbackTitle;
+            document.getElementById('scene-modal-studio').textContent   = '';
+            document.getElementById('scene-modal-stats').innerHTML      = '';
+            document.getElementById('scene-modal-performers-section').style.display = 'none';
+            document.getElementById('scene-modal-tags-section').style.display      = 'none';
+            document.getElementById('scene-modal-desc-section').style.display      = 'none';
+
+            const poster = document.getElementById('scene-modal-poster');
+            if (prog && prog.icon_url) {
+                poster.style.display = 'block';
+                poster.src = prog.icon_url;
+            } else {
+                poster.style.display = 'none';
+            }
+
+            const metaParts = [];
+            if (prog && prog.year)   metaParts.push({ icon: '📅', text: prog.year });
+            if (prog && prog.rating) metaParts.push({ icon: '🔞', text: prog.rating });
+            if (prog) {
+                const fmt = ts => new Date(ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+                metaParts.push({ icon: '🕐', text: `${fmt(prog.start_ts)} – ${fmt(prog.stop_ts)}` });
+            }
+            document.getElementById('scene-modal-meta').innerHTML = metaParts
+                .map(p => `<span class="scene-modal-meta-item"><span>${p.icon}</span><span>${escapeHTML(String(p.text))}</span></span>`)
+                .join('');
+
+            if (prog && prog.desc) {
+                document.getElementById('scene-modal-desc').textContent = prog.desc;
+                document.getElementById('scene-modal-desc-section').style.display = '';
+            }
+        }
+
+        function _fillEpgModalFromScene(scene) {
+            document.getElementById('scene-modal-title-el').textContent = scene.title || '';
+            document.getElementById('scene-modal-studio').textContent   = scene.studio || '';
+
+            const poster = document.getElementById('scene-modal-poster');
+            poster.style.display = 'block';
+            poster.src = `/api/livetv/scene/${scene.id}/screenshot`;
+
+            const metaParts = [];
+            if (scene.date) metaParts.push({ icon: '📅', text: scene.date });
+            if (scene.rating !== null && scene.rating !== undefined && scene.rating > 0)
+                metaParts.push({ icon: '⭐', text: `${(scene.rating / 10).toFixed(1)} / 10` });
+            if (scene.code) metaParts.push({ icon: '#', text: scene.code });
+            document.getElementById('scene-modal-meta').innerHTML = metaParts
+                .map(p => `<span class="scene-modal-meta-item"><span>${p.icon}</span><span>${escapeHTML(String(p.text))}</span></span>`)
+                .join('');
+
+            const statParts = [];
+            if (scene.play_count > 0) statParts.push(`Plays: <span class="scene-modal-stat-val">${scene.play_count}</span>`);
+            if (scene.o_counter > 0)  statParts.push(`O-Counter: <span class="scene-modal-stat-val">${scene.o_counter}</span>`);
+            if (scene.organized)      statParts.push(`<span class="scene-modal-stat-val" style="color:var(--success)">✓ Organized</span>`);
+            document.getElementById('scene-modal-stats').innerHTML = statParts.join('  ·  ');
+
+            if (scene.details) {
+                document.getElementById('scene-modal-desc').textContent = scene.details;
+                document.getElementById('scene-modal-desc-section').style.display = '';
+            } else {
+                document.getElementById('scene-modal-desc-section').style.display = 'none';
+            }
+
+            if (scene.performers && scene.performers.length) {
+                document.getElementById('scene-modal-performers').innerHTML =
+                    scene.performers.map(p => `<span class="scene-pill scene-pill-performer">${escapeHTML(p)}</span>`).join('');
+                document.getElementById('scene-modal-performers-section').style.display = '';
+            } else {
+                document.getElementById('scene-modal-performers-section').style.display = 'none';
+            }
+
+            if (scene.tags && scene.tags.length) {
+                document.getElementById('scene-modal-tags').innerHTML =
+                    scene.tags.map(t => `<span class="scene-pill">${escapeHTML(t)}</span>`).join('');
+                document.getElementById('scene-modal-tags-section').style.display = '';
+            } else {
+                document.getElementById('scene-modal-tags-section').style.display = 'none';
+            }
+        }
+
+        // Close modals on Escape key
+        document.addEventListener('keydown', e => {
+            if (e.key === 'Escape') {
+                closeSceneModal();
+                closeLogoModal();
+                closeInsertModal();
+                closeAddChannelModal();
+            }
+        });
     </script>

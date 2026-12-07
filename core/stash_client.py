@@ -28,12 +28,13 @@ def cache_log(func, *args, **kwargs):
 
 # Lightweight fields for fast library browsing (Grid View)
 BASE_SCENE_FIELDS = """
-    id title code date details o_counter play_count rating100 created_at organized resume_time
-    files { path duration video_codec audio_codec frame_rate bit_rate width height format size basename } 
-    studio { id name image_path } 
-    tags { name } 
-    performers { name id image_path } 
+    id title code date details o_counter play_count rating100 created_at organized resume_time interactive
+    files { path duration video_codec audio_codec frame_rate bit_rate width height format size basename }
+    studio { id name image_path }
+    tags { id name }
+    performers { name id image_path }
     captions { language_code caption_type }
+    paths { caption funscript }
 """
 
 # Heavy fields including Markers for individual scene details and playback
@@ -134,9 +135,22 @@ async def fetch_scenes(filter_args: Dict[str, Any], page: int = 1, per_page: int
     
     query = f"query FindScenes($filter: FindFilterType, $scene_filter: SceneFilterType) {{ findScenes(filter: $filter, scene_filter: $scene_filter) {{ count scenes {{ {BASE_SCENE_FIELDS} }} }} }}"
     filter_args.update({"page": page, "per_page": per_page})
-    
+    logger.debug(f"fetch_scenes scene_filter: {sf}")
     data = await call_graphql(query, {"filter": filter_args, "scene_filter": sf})
     return data.get("findScenes") if data else {"count": 0, "scenes": []}
+
+async def get_stash_interface_config() -> dict:
+    """Reads Handy-relevant interface settings from Stash (handyKey, funscriptOffset,
+    useStashHostedFunscript). Used by the Handy controller (Feature 3). Returns {} on failure.
+
+    Intentionally NOT cached: it's read at most a couple of times per playback (prewarm +
+    activation), and caching made mode toggles in Stash take up to 5 min / a restart to apply."""
+    data = await call_graphql(
+        "query { configuration { interface { handyKey funscriptOffset useStashHostedFunscript } } }"
+    )
+    if data and data.get("configuration", {}).get("interface"):
+        return data["configuration"]["interface"]
+    return {}
 
 @cached(ttl=60)
 async def get_stash_stats() -> dict:
@@ -145,17 +159,47 @@ async def get_stash_stats() -> dict:
 
 @cached(ttl=300)
 async def get_all_studios():
-    data = await call_graphql("query AllStudios { allStudios { id name image_path } }")
-    return data.get("allStudios", []) if data else []
+    data = await call_graphql("query { findStudios(filter: { per_page: -1 }) { studios { id name image_path } } }")
+    return data.get("findStudios", {}).get("studios", []) if data else []
+
+async def fetch_studios_in_filter(scene_filter: dict) -> list:
+    """Returns alphabetically-sorted unique studios from scenes matching scene_filter."""
+    query = """
+    query($scene_filter: SceneFilterType) {
+        findScenes(filter: { per_page: -1 }, scene_filter: $scene_filter) {
+            scenes { studio { id name image_path } }
+        }
+    }
+    """
+    data = await call_graphql(query, {"scene_filter": scene_filter})
+    if not data:
+        return []
+    seen: set = set()
+    studios = []
+    for scene in data.get("findScenes", {}).get("scenes", []):
+        s = scene.get("studio")
+        if s and s.get("id") and s["id"] not in seen:
+            seen.add(s["id"])
+            studios.append(s)
+    return sorted(studios, key=lambda s: (s.get("name") or "").lower())
 
 async def update_resume_time(scene_id: str, time_seconds: float):
     await call_graphql("mutation SceneSaveActivity($id: ID!, $resume_time: Float) { sceneSaveActivity(id: $id, resume_time: $resume_time) }", {"id": scene_id, "resume_time": time_seconds})
 
 async def increment_play_count(scene_id: str):
-    await call_graphql("mutation($id: ID!) { sceneIncrementPlayCount(id: $id) }", {"id": scene_id})
+    await call_graphql("mutation($id: ID!) { sceneAddPlay(id: $id) { count } }", {"id": scene_id})
+
+async def reset_play_count(scene_id: str):
+    await call_graphql("mutation($id: ID!) { sceneResetPlayCount(id: $id) }", {"id": scene_id})
+
+async def reset_activity(scene_id: str):
+    await call_graphql(
+        "mutation($id: ID!) { sceneResetActivity(id: $id, reset_resume: true, reset_duration: true) }",
+        {"id": scene_id}
+    )
 
 async def increment_o_counter(scene_id: str):
-    await call_graphql("mutation SceneAddO($id: ID!, $times: [Timestamp!]) { sceneAddO(id: $id, times: $times) { count } }", {"id": scene_id})
+    await call_graphql("mutation SceneAddO($id: ID!) { sceneAddO(id: $id) { count } }", {"id": scene_id})
 
 async def update_rating(scene_id: str, rating100: int):
     await call_graphql("mutation SceneUpdate($input: SceneUpdateInput!) { sceneUpdate(input: $input) { id } }", {"input": {"id": scene_id, "rating100": rating100}})
@@ -166,7 +210,7 @@ async def destroy_scene(scene_id: str, delete_file: bool = False) -> bool:
 
 @cached(ttl=300)
 async def get_all_tags() -> list:
-    data = await call_graphql("""query { findTags(filter: {per_page: -1, sort: "name", direction: ASC}, tag_filter: {scene_count: {value: 0, modifier: GREATER_THAN}}) { tags { id name } } }""")
+    data = await call_graphql("""query { findTags(filter: {per_page: -1, sort: "name", direction: ASC}, tag_filter: {scene_count: {value: 0, modifier: GREATER_THAN}}) { tags { id name image_path } } }""")
     return data.get("findTags", {}).get("tags", []) if data else []
 
 @cached(ttl=300)
@@ -180,6 +224,24 @@ async def get_saved_filters() -> list:
 async def get_performer(performer_id: str):
     data = await call_graphql("""query FindPerformer($id: ID!) { findPerformer(id: $id) { id name image_path alias_list gender birthdate country ethnicity hair_color eye_color height_cm weight measurements piercings tattoos details fake_tits career_length penis_length circumcised } }""", {"id": performer_id})
     return data.get("findPerformer") if data else None
+
+@cached(ttl=300)
+async def get_studio(studio_id: str):
+    """Studio with its parent (for similar-items fan-out). Cached — hierarchy is stable."""
+    data = await call_graphql(
+        "query FindStudio($id: ID!) { findStudio(id: $id) { id name parent_studio { id name } } }",
+        {"id": studio_id},
+    )
+    return data.get("findStudio") if data else None
+
+@cached(ttl=300)
+async def get_tag(tag_id: str):
+    """Tag with its parents (for similar-items fan-out). Cached — hierarchy is stable."""
+    data = await call_graphql(
+        "query FindTag($id: ID!) { findTag(id: $id) { id name parents { id name } } }",
+        {"id": tag_id},
+    )
+    return data.get("findTag") if data else None
 
 async def clear_all_caches():
     """Flush the in-memory aiocache so fresh data is fetched from Stash on the next request."""
@@ -271,7 +333,7 @@ async def fetch_recent_watch_history(limit: int = 50) -> list:
         filter: { sort: "updated_at", direction: DESC, per_page: $per_page },
         scene_filter: { play_count: { value: 0, modifier: GREATER_THAN } }
       ) {
-        scenes { id title play_count resume_time performers { id name } studio { id name } }
+        scenes { id title play_count resume_time performers { id name } studio { id name } tags { id name } }
       }
     }
     """

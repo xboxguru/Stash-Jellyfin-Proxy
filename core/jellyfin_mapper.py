@@ -54,13 +54,41 @@ def encode_id(prefix: str, raw_id: str) -> str:
 
 def decode_id(encoded_id: str) -> str:
     clean_id = encoded_id.replace("-", "")
-    if clean_id.startswith("scene") or clean_id.startswith("person") or clean_id.startswith("studio"): return encoded_id 
+    if clean_id.startswith("scene") or clean_id.startswith("person") or clean_id.startswith("studio"): return encoded_id
+    # Vertical Multi-View items are minted with a 'vscene-' prefix so is_vertical_id()
+    # can tell the compositor to trigger; normalize the leading 'v' away here so every
+    # other consumer (images, metadata, userdata, streams) sees the plain 'scene-' id
+    # and needs no changes.  Handle both the already-decoded and hex-encoded forms.
+    if clean_id.startswith("vscene"):
+        return "scene-" + encoded_id.split("-", 1)[1] if "-" in encoded_id else encoded_id
     try:
         decoded_str = bytes.fromhex(clean_id).decode('utf-8').replace("\x00", "").strip()
-        if any(prefix in decoded_str for prefix in ["scene-", "person-", "studio-", "tag-", "root-", "filter-", "year-"]):
+        if decoded_str.startswith("vscene-"):
+            return decoded_str[1:]  # "vscene-11" -> "scene-11"
+        if any(prefix in decoded_str for prefix in ["scene-", "person-", "studio-", "tag-", "root-", "filter-", "year-", "ch-", "channel-"]):
             return decoded_str
     except Exception: pass
     return encoded_id
+
+def is_vertical_id(encoded_id: str) -> bool:
+    """True if this encoded item id was minted for the Vertical Multi-View library.
+
+    Vertical library items carry a 'vscene-' prefix (vs. the normal 'scene-') so the
+    compositor triggers only for clips launched from the Vertical library, while
+    decode_id() transparently normalizes them back to 'scene-' for every other
+    consumer.  The same scene browsed from a normal library keeps its 'scene-' id
+    and plays normally (Feature 1 decision 9).
+    """
+    if not encoded_id:
+        return False
+    clean_id = encoded_id.replace("-", "")
+    if clean_id.startswith("vscene"):
+        return True
+    try:
+        decoded = bytes.fromhex(clean_id).decode("utf-8").replace("\x00", "").strip()
+        return decoded.startswith("vscene-")
+    except Exception:
+        return False
 
 def generate_sort_name(title: str) -> str:
     """Sanitizes titles for strict Android TV / Wholphin alphabet grouping."""
@@ -104,31 +132,99 @@ def _build_trickplay_dict(item_id: str, runtime_ticks: int, files: list) -> dict
     interval_ms = int((runtime_ticks / 10000) / thumbnail_count)
     return {item_id: {str(actual_width): {"Width": actual_width, "Height": actual_height, "TileWidth": 9, "TileHeight": 9, "ThumbnailCount": thumbnail_count, "Interval": interval_ms, "Bandwidth": 0}}}
 
-def _build_media_sources(item_id: str, path: str, files: list, runtime_ticks: int, title: str) -> list:
+_LANG_NAMES = {
+    "eng": "English", "spa": "Spanish", "fra": "French", "deu": "German",
+    "ita": "Italian", "por": "Portuguese", "jpn": "Japanese", "zho": "Chinese",
+    "kor": "Korean", "rus": "Russian", "ara": "Arabic", "und": "Unknown",
+}
+
+def _build_subtitle_streams(item_id: str, captions: list) -> list:
+    streams = []
+    for i, cap in enumerate(captions):
+        lang = cap.get("language_code") or "und"
+        fmt = (cap.get("caption_type") or "srt").lower()
+        codec = "subrip" if fmt == "srt" else fmt
+        index = 2 + i
+        lang_name = _LANG_NAMES.get(lang.lower(), lang.upper())
+        streams.append({
+            "Codec": codec,
+            "Type": "Subtitle",
+            "Language": lang,
+            "Title": lang_name,
+            "DisplayTitle": lang_name,
+            "Index": index,
+            "IsDefault": False,
+            "IsForced": False,
+            "IsExternal": True,
+            "IsTextSubtitleStream": True,
+            "SupportsExternalStream": True,
+            "IsInterlaced": False,
+            "IsHearingImpaired": False,
+            "DeliveryMethod": "External",
+            "DeliveryUrl": f"/videos/{item_id}/subtitles/{index}/stream.{fmt}"
+        })
+    return streams
+
+def _build_media_sources(item_id: str, path: str, files: list, runtime_ticks: int, title: str, captions: list = None, vertical: bool = False, force_transcode_only: bool = False) -> list:
     if not path or not files: return []
     file_data = files[0]
     v_codec = str(file_data.get("video_codec") or "h264").lower()
     a_codec = str(file_data.get("audio_codec") or "aac").lower()
     container = str(file_data.get("format") or "mp4").lower()
-    
+
     needs_transcode = v_codec not in ["h264", "h265", "hevc", "avc", "vp8", "vp9", "av1"] or container not in ["mp4", "m4v", "mov", "webm"]
     base_stream_flags = {"IsInterlaced": False, "IsDefault": True, "IsForced": False, "IsHearingImpaired": False, "IsExternal": False, "IsTextSubtitleStream": False, "SupportsExternalStream": False}
-    
+
     video_stream = {**base_stream_flags, "Codec": v_codec, "Type": "Video", "Width": file_data.get("width") or 0, "Height": file_data.get("height") or 0, "Index": 0, "BitRate": file_data.get("bit_rate") or 0, "IsAVC": v_codec in ["h264", "avc"]}
     audio_stream = {**base_stream_flags, "Codec": a_codec, "Type": "Audio", "Index": 1, "Channels": 2}
+    subtitle_streams = _build_subtitle_streams(item_id, captions or [])
 
     media_source = {
         "Id": item_id, "Path": path, "Protocol": "File", "Type": "Default", "Container": container,
         "RunTimeTicks": runtime_ticks, "IsRemote": False, "SupportsTranscoding": True, "VideoType": "VideoFile",
-        "MediaStreams": [video_stream, audio_stream], "MediaAttachments": [], "Formats": [], "RequiredHttpHeaders": {},
+        "MediaStreams": [video_stream, audio_stream] + subtitle_streams, "MediaAttachments": [], "Formats": [], "RequiredHttpHeaders": {},
         "Name": title, "Size": int(file_data.get("size") or 0), "ReadAtNativeFramerate": False, "SupportsProbing": True,
         "IgnoreDts": False, "IgnoreIndex": False, "GenPtsInput": False, "IsInfiniteStream": False, "RequiresOpening": False, "RequiresClosing": False, "RequiresLooping": False, "HasSegments": False
     }
 
-    if needs_transcode:
-        media_source.update({"SupportsDirectPlay": False, "SupportsDirectStream": False, "TranscodingUrl": f"/Videos/{item_id}/master.m3u8", "TranscodingSubProtocol": "hls", "TranscodingContainer": "ts"})
+    forced_transcode = getattr(config, "ENABLE_FORCED_TRANSCODE", True)
+    transcode_url = f"/Videos/{item_id}/master.m3u8"
+
+    if vertical:
+        # Vertical Multi-View: always drive the triptych compositor.  Advertise an
+        # HLS transcode and disable direct play so the client fetches our composite
+        # manifest instead of the raw file (mirrors the Live TV channel wiring).
+        # endpoint_stream detects the vscene- id and redirects to a fresh session;
+        # PlaybackInfo overrides this with a session-scoped URL when it runs first.
+        media_source.update({"SupportsDirectPlay": False, "SupportsDirectStream": False, "TranscodingUrl": transcode_url, "TranscodingSubProtocol": "hls", "TranscodingContainer": "ts"})
+        play_path = "forced-hls (vertical)"
+    elif needs_transcode:
+        # Incompatible codec/container — direct play disabled, HLS transcode only (unchanged).
+        media_source.update({"SupportsDirectPlay": False, "SupportsDirectStream": False, "TranscodingUrl": transcode_url, "TranscodingSubProtocol": "hls", "TranscodingContainer": "ts"})
+        play_path = "forced-hls (incompatible)"
+    elif forced_transcode and force_transcode_only:
+        # Feature 2 — the client explicitly requested transcode-only for this play
+        # (PlaybackInfo sent EnableDirectPlay=false + EnableTranscoding=true, i.e. the user
+        # picked "Play with -> Transcoding").  Honor it: disable direct play and advertise the
+        # Stash HLS TranscodingUrl only, so the client actually fetches master.m3u8 instead of
+        # direct-playing the compatible file (§2.3.1 finding — clients ignore a TranscodingUrl
+        # while DirectPlay is still advertised).
+        media_source.update({"SupportsDirectPlay": False, "SupportsDirectStream": False, "TranscodingUrl": transcode_url, "TranscodingSubProtocol": "hls", "TranscodingContainer": "ts"})
+        play_path = "forced-hls (client-requested)"
     else:
+        # Compatible file, no explicit transcode request → DirectPlay only, and crucially NO
+        # TranscodingUrl.  Advertising a TranscodingUrl *alongside* DirectPlay (the old
+        # dual-advertise) made some clients — notably Firefox Jellyfin Web — load hls.js and
+        # then deadlock against the direct .mp4 fetch (§2.10 risk, confirmed 2026-07-15).
+        # Forced transcode stays fully available on demand: Wholphin/Fladder re-request
+        # PlaybackInfo with EnableDirectPlay=false (handled by the branch above), and
+        # SupportsTranscoding=true is still advertised so the client offers the option.  This
+        # is identical whether the kill-switch is on or off — the flag now only gates whether
+        # an explicit client transcode request (force_transcode_only) is honored.
         media_source.update({"SupportsDirectPlay": True, "SupportsDirectStream": True, "DirectStreamUrl": f"/Videos/{item_id}/stream", "TranscodingSubProtocol": "http"})
+        play_path = "directplay (forced-transcode on demand)" if forced_transcode else "directplay-only"
+
+    logger.info(f"PlaybackInfo MediaSource: item={item_id} play_path={play_path} codec={v_codec}/{container} forced_transcode={forced_transcode} force_transcode_only={force_transcode_only}")
     return [media_source]
 
 def _build_people(performers: list, cache_version: int, fake_blurhash: str) -> list:
@@ -185,9 +281,11 @@ def _build_studios(studio_obj: dict, cache_version: int, fake_blurhash: str) -> 
         studio_item.update({"PrimaryImageTag": s_tag, "ImageTags": {"Primary": s_tag}, "ImageBlurHashes": {"Primary": {s_tag: fake_blurhash}}})
     return [studio_item]
 
-def format_jellyfin_item(scene: Dict[str, Any], parent_id: str = None) -> Dict[str, Any]:
+def format_jellyfin_item(scene: Dict[str, Any], parent_id: str = None, vertical: bool = False, force_transcode_only: bool = False) -> Dict[str, Any]:
     raw_id = str(scene.get("id"))
-    item_id = encode_id("scene", raw_id)
+    # Vertical-library items get a 'vscene-' id so playback triggers the compositor;
+    # decode_id() normalizes it back to 'scene-' everywhere else (see is_vertical_id).
+    item_id = encode_id("vscene" if vertical else "scene", raw_id)
     cache_version = getattr(config, "CACHE_VERSION", 0)
     fake_blurhash = "LKO2?U%2Tw=w]~RBVZRi};RPxuwH"
     files = scene.get("files") or []
@@ -219,7 +317,7 @@ def format_jellyfin_item(scene: Dict[str, Any], parent_id: str = None) -> Dict[s
         "ImageBlurHashes": {"Primary": {primary_tag: fake_blurhash}, "Thumb": {primary_tag: fake_blurhash}, "Backdrop": {backdrop_tag: fake_blurhash}},
         "RunTimeTicks": runtime_ticks, "Width": (files[0].get("width") or 0) if files else 0, "Height": (files[0].get("height") or 0) if files else 0,
         "Trickplay": _build_trickplay_dict(item_id, runtime_ticks, files),
-        "MediaSources": _build_media_sources(item_id, path, files, runtime_ticks, title),
+        "MediaSources": _build_media_sources(item_id, path, files, runtime_ticks, title, scene.get("captions"), vertical=vertical, force_transcode_only=force_transcode_only),
         "People": _build_people(scene.get("performers") or [], cache_version, fake_blurhash),
         "Studios": _build_studios(scene.get("studio"), cache_version, fake_blurhash),
         "UserData": {

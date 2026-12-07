@@ -2,9 +2,11 @@
 stash_jellyfin_proxy.conf
 .env
 authenticated_IPs.json
-stats.json
+*.json
 display_preferences.json
 test.ps1
+.venv*
+channel_logos/
 
 # Python artifacts
 __pycache__/
@@ -12,15 +14,23 @@ __pycache__/
 *$py.class
 .pytest_cache/
 
-# Logs
+# Logs (older versions wrote the Stash API key into these: never commit them)
 *.log
+*.log.*
+stash_jellyfin_proxy.log*
+livetv_ffmpeg/
+vertical_ffmpeg/
+client_logs/
 config/logos/
-*.log.?
 
 # IDE settings
 .vscode/
 .idea/
 .DS_Store
+*.md
+# ...except checked-in dev docs
+!docs/
+!docs/**/*.md
 
 # Jellyfin Web UI (Local Testing)
 jellyfin-web/

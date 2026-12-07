@@ -7,7 +7,9 @@ from datetime import datetime, timezone
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.requests import Request
 import config
+from core.redact import redact
 import state
+from api.ui_routes import _check_login_rate_limit, _record_login_failure
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +65,7 @@ def _get_full_user() -> dict:
             "EnableSharedDeviceControl": True,
             "EnableRemoteAccess": True,
             "EnableLiveTvManagement": False,
-            "EnableLiveTvAccess": False,
+            "EnableLiveTvAccess": getattr(config, "ENABLE_LIVE_TV", False) and (getattr(config, "ENABLE_TUNARR", False) or getattr(config, "ENABLE_STASH_CHANNELS", False)),
             "EnableMediaPlayback": True,
             "EnableAudioPlaybackTranscoding": True,
             "EnableVideoPlaybackTranscoding": True,
@@ -187,18 +189,24 @@ async def endpoint_users(request: Request):
 async def endpoint_authenticate_by_name(request: Request):
     try: data = await request.json()
     except Exception: data = {}
-        
+
+    client_ip = request.client.host if request.client else "127.0.0.1"
+
+    if not _check_login_rate_limit(client_ip):
+        logger.warning(f"Rate limit exceeded for login attempts from {client_ip}")
+        return JSONResponse({"error": "Too many login attempts"}, status_code=429)
+
     username = data.get("Username", data.get("username", ""))
     password = data.get("Pw", data.get("pw", data.get("Password", "")))
-    
+
     expected_user = str(getattr(config, "SJS_USER", "")).strip()
     expected_pass = str(getattr(config, "SJS_PASSWORD", "")).strip()
-    client_ip = request.client.host if request.client else "127.0.0.1"
-    
+
     if expected_user and (username.lower() != expected_user.lower() or password != expected_pass):
+        _record_login_failure(client_ip)
         logger.warning(f"Failed authentication attempt for user '{username}' from IP {client_ip}")
         return JSONResponse({"error": "Invalid username or password"}, status_code=401)
-            
+
     logger.info(f"User '{username}' successfully authenticated from {client_ip}")
     return JSONResponse(_build_auth_payload(request, _get_full_user(), data))
 
@@ -234,6 +242,10 @@ async def endpoint_client_log(request: Request):
         # 1. Grab the raw log text sent by the app
         body = await request.body()
         client_ip = request.client.host if request.client else "unknown"
+        max_bytes = int(getattr(config, "CLIENT_LOG_MAX_BYTES", 1048576))
+        if len(body) > max_bytes:
+            logger.warning(f"Rejected oversized client log upload from {client_ip}: {len(body)} bytes")
+            return JSONResponse({"error": "Log payload too large"}, status_code=413)
         
         # 2. Extract the actual Client Name using our existing helper
         client_info = _parse_client_info(request, {})
@@ -249,14 +261,16 @@ async def endpoint_client_log(request: Request):
         # 4. Save with format: Jellyfin_AndroidTV_192.168.0.173_1775085060.log
         filename = os.path.join(log_dir, f"{safe_client_name}_{client_ip}_{int(time.time())}.log")
         
-        with open(filename, "wb") as f:
-            f.write(body)
+        # Client logs routinely contain the client's proxy token (api_key= in
+        # URLs, X-Emby-Token headers); mask credentials before they hit disk.
+        with open(filename, "w", encoding="utf-8") as f:
+            f.write(redact(body.decode("utf-8", errors="replace")))
             
-        logger.info(f"📥 Client crash log successfully caught and saved to {filename}")
+        logger.info(f"Client crash log saved to {filename}")
         
     except Exception as e:
         logger.error(f"Failed to save client log: {e}")
-        return JSONResponse({"error": str(e)}, status_code=500)
+        return JSONResponse({"error": redact(str(e))}, status_code=500)
         
     # Always return OK so the client knows it was received
     return JSONResponse({"FileName": os.path.basename(filename)})
@@ -276,7 +290,7 @@ async def endpoint_quickconnect_initiate(request: Request):
         "authorized": False, 
         "timestamp": timestamp
     }
-    logger.info(f"QuickConnect initiated. Code: {code} | Secret: {secret}")
+    logger.debug("QuickConnect initiated for a client session.")
     
     # Parse the client info to populate the required fields
     client_info = _parse_client_info(request, {})
@@ -321,7 +335,7 @@ async def endpoint_quickconnect_authorize(request: Request):
     for secret, session in state.quick_connect_sessions.items():
         if session["code"] == code:
             session["authorized"] = True
-            logger.info(f"QuickConnect Web UI approved code: {code}")
+            logger.info("QuickConnect Web UI approved a code.")
             return JSONResponse({"Success": True})
             
     return JSONResponse({"Error": "Invalid code"}, status_code=400)
@@ -338,7 +352,7 @@ async def endpoint_authenticate_by_quickconnect(request: Request):
     if not session or not session.get("authorized"):
         return Response(status_code=401)
 
-    logger.info(f"Finalizing QuickConnect login for secret: {secret}")
+    logger.info("Finalizing QuickConnect login.")
     
     user_data = _get_full_user()
     response_payload = _build_auth_payload(request, user_data, data)
@@ -353,10 +367,14 @@ async def endpoint_blackhole(request: Request):
     if "sessions" in path_lower and request.method == "GET": return JSONResponse([])
     if "branding/css" in path_lower: return Response(content="", media_type="text/css")
 
-    array_endpoints = ["/plugins", "/scheduledtasks", "/channels", "/livetv", "/providers"]
+    array_endpoints = ["/plugins", "/scheduledtasks", "/channels", "/providers"]
     if any(x in path_lower for x in array_endpoints): return JSONResponse([])
-        
+
+    if "/livetv" in path_lower:
+        return JSONResponse({"Items": [], "TotalRecordCount": 0, "StartIndex": 0})
+
     if "configuration" in path_lower:
         return JSONResponse({"PlayDefaultAudioTrack": True, "SubtitleMode": "Default"})
 
+    logger.warning(f"Blackhole: {request.method} {request.url.path}")
     return JSONResponse({})
