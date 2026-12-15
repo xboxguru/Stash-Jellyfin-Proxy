@@ -1,5 +1,8 @@
-# Stage 1: Steal the compiled Web UI from the official Jellyfin image
-FROM jellyfin/jellyfin:10.9.11 AS jellyfin-base
+# Stage 1: Steal the compiled Web UI from the official Jellyfin image.
+# Keep the local (gitignored) ./jellyfin-web copy on the same tag for testing:
+#   docker create jellyfin/jellyfin:<tag> → docker cp <id>:/jellyfin/jellyfin-web ./jellyfin-web
+ARG JELLYFIN_WEB_VERSION=12.4
+FROM jellyfin/jellyfin:${JELLYFIN_WEB_VERSION} AS jellyfin-base
 
 # Stage 2: Build our actual Proxy image
 FROM python:3.11-slim-bookworm
@@ -51,7 +54,8 @@ COPY templates/ /app/templates/
 COPY *.py /app/
 COPY docker-entrypoint.sh /docker-entrypoint.sh
 
-RUN chmod +x /docker-entrypoint.sh
+# Strip CRs in case the build context came from a Windows CRLF checkout.
+RUN sed -i 's/\r$//' /docker-entrypoint.sh && chmod +x /docker-entrypoint.sh
 
 WORKDIR /app
 

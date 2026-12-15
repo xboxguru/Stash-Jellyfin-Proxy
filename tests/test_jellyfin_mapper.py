@@ -451,3 +451,44 @@ class TestFormatJellyfinItem:
         item = format_jellyfin_item(scene)
         assert len(item["Id"]) == 32
         assert all(c in "0123456789abcdef" for c in item["Id"])
+
+
+# ── Jellyfin 12.x SDK required fields (Findroid "Field ... is required") ────
+
+_SDK_STREAM_REQUIRED = {"VideoRange", "VideoRangeType", "AudioSpatialFormat", "IsInterlaced",
+                        "IsDefault", "IsForced", "IsHearingImpaired", "IsOriginal", "Type",
+                        "Index", "IsExternal", "IsTextSubtitleStream", "SupportsExternalStream"}
+_SDK_SOURCE_REQUIRED = {"Protocol", "Type", "IsRemote", "ReadAtNativeFramerate", "IgnoreDts",
+                        "IgnoreIndex", "GenPtsInput", "SupportsTranscoding", "SupportsDirectStream",
+                        "SupportsDirectPlay", "IsInfiniteStream", "UseMostCompatibleTranscodingProfile",
+                        "RequiresOpening", "RequiresClosing", "RequiresLooping", "SupportsProbing",
+                        "TranscodingSubProtocol", "HasSegments"}
+
+
+class TestSdkRequiredFields:
+    @pytest.mark.parametrize("kwargs", [{}, {"video_codec": "mpeg4", "fmt": "avi"}])
+    def test_media_source_and_streams_complete(self, kwargs):
+        item = format_jellyfin_item(make_scene(**kwargs))
+        ms = item["MediaSources"][0]
+        missing = {k for k in _SDK_SOURCE_REQUIRED if ms.get(k) is None}
+        assert not missing, f"MediaSource missing {missing}"
+        for s in ms["MediaStreams"]:
+            missing = {k for k in _SDK_STREAM_REQUIRED if s.get(k) is None}
+            assert not missing, f"{s['Type']} stream missing {missing}"
+
+    def test_video_range_values(self):
+        streams = format_jellyfin_item(make_scene())["MediaSources"][0]["MediaStreams"]
+        by_type = {s["Type"]: s for s in streams}
+        assert by_type["Video"]["VideoRange"] == "SDR"
+        assert by_type["Audio"]["VideoRange"] == "Unknown"
+        assert all(s["AudioSpatialFormat"] == "None" for s in streams)
+
+    def test_complete_keeps_existing_values(self):
+        from core.jellyfin_mapper import sdk_complete_media_source
+        src = sdk_complete_media_source({"Protocol": "Http", "TranscodingSubProtocol": "hls",
+                                         "MediaStreams": [{"Type": "Video", "Index": 0, "IsDefault": True,
+                                                           "VideoRange": "HDR"}]})
+        assert src["Protocol"] == "Http" and src["TranscodingSubProtocol"] == "hls"
+        assert src["MediaStreams"][0]["IsDefault"] is True
+        assert src["MediaStreams"][0]["VideoRange"] == "HDR"
+        assert src["MediaStreams"][0]["IsOriginal"] is False

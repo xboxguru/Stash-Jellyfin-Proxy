@@ -282,10 +282,10 @@ async def endpoint_tags(request: Request):
         total_count = len(filtered)
         if limit > 0:
             filtered = filtered[start_index : start_index + limit]
-        jelly_tags = [{"Name": t.get("name"), "Id": encode_id("tag", str(t.get("id"))), "Type": item_type, "ServerId": server_id, "IsFolder": False} for t in filtered]
+        jelly_tags = [{"Name": t.get("name"), "Id": encode_id("tag", str(t.get("id"))), "Type": item_type, "MediaType": "Unknown", "ServerId": server_id, "IsFolder": False} for t in filtered]
         return JSONResponse({"Items": jelly_tags, "TotalRecordCount": total_count, "StartIndex": start_index})
 
-    jelly_tags = [{"Name": t.get("name"), "Id": encode_id("tag", str(t.get("id"))), "Type": item_type, "ServerId": server_id, "IsFolder": False} for t in stash_tags]
+    jelly_tags = [{"Name": t.get("name"), "Id": encode_id("tag", str(t.get("id"))), "Type": item_type, "MediaType": "Unknown", "ServerId": server_id, "IsFolder": False} for t in stash_tags]
     return JSONResponse({"Items": jelly_tags, "TotalRecordCount": len(jelly_tags), "StartIndex": 0})
 
 
@@ -318,7 +318,7 @@ async def endpoint_studios(request: Request):
         studios = [s for s in studios if search_term in (s.get("name") or "").lower()]
 
     jelly_studios = [{
-        "Name": s.get("name"), "Id": encode_id("studio", str(s.get("id"))), "Type": "Studio", "ServerId": server_id, "IsFolder": False,
+        "Name": s.get("name"), "Id": encode_id("studio", str(s.get("id"))), "Type": "Studio", "MediaType": "Unknown", "ServerId": server_id, "IsFolder": False,
         "ImageTags": {"Primary": generate_image_tag("studio", str(s.get("id")), cache_version)}, "HasPrimaryImage": bool(s.get("image_path")),
     } for s in studios]
     return JSONResponse({"Items": jelly_studios, "TotalRecordCount": len(jelly_studios), "StartIndex": 0})

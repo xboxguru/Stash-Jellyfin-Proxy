@@ -127,11 +127,11 @@ def _composite_media_source(session_id: str, scene: dict) -> dict:
         "MediaStreams": [
             {"VideoRange": "SDR", "VideoRangeType": "SDR", "AudioSpatialFormat": "None",
              "DisplayTitle": "SDR", "IsInterlaced": False, "IsDefault": True,
-             "IsForced": False, "IsHearingImpaired": False, "Type": "Video", "Index": 0,
+             "IsForced": False, "IsHearingImpaired": False, "IsOriginal": False, "Type": "Video", "Index": 0,
              "IsExternal": False, "IsTextSubtitleStream": False, "SupportsExternalStream": False},
             {"VideoRange": "Unknown", "VideoRangeType": "Unknown", "AudioSpatialFormat": "None",
              "DisplayTitle": "", "IsInterlaced": False, "IsDefault": False,
-             "IsForced": False, "IsHearingImpaired": False, "Type": "Audio", "Index": 1,
+             "IsForced": False, "IsHearingImpaired": False, "IsOriginal": False, "Type": "Audio", "Index": 1,
              "IsExternal": False, "IsTextSubtitleStream": False, "SupportsExternalStream": False},
         ],
         "MediaAttachments": [],

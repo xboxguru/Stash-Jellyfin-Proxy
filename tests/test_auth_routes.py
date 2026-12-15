@@ -192,3 +192,54 @@ class TestRateLimiting:
                 "Username": "bad", "Pw": "bad"
             })
         assert r.status_code in (401, 429)
+
+
+# ── jellyfin-web 10.10+/12.x compatibility ─────────────────────────────────
+
+class TestWebClientCompat:
+    def test_system_info_has_cast_receivers_list(self, client):
+        # The Playback settings page iterates this; a missing field crashes it.
+        data = client.get("/system/info").json()
+        assert isinstance(data["CastReceiverApplications"], list)
+        assert all({"Id", "Name"} <= set(a) for a in data["CastReceiverApplications"])
+
+    @pytest.mark.parametrize("ip,local,in_network", [
+        ("127.0.0.1", True, True),
+        ("192.168.0.50", False, True),
+        ("10.1.2.3", False, True),
+        ("8.8.8.8", False, False),
+        ("testclient", False, False),
+    ])
+    def test_system_endpoint_reflects_client_network(self, client, monkeypatch, ip, local, in_network):
+        import api.middleware
+        monkeypatch.setattr(api.middleware, "get_client_ip", lambda scope: ip)
+        data = client.get("/system/endpoint").json()
+        assert data == {"IsLocal": local, "IsInNetwork": in_network}
+
+    def test_bitrate_test_returns_requested_size(self, client):
+        r = client.get("/playback/bitratetest", params={"Size": 500000})
+        assert r.status_code == 200
+        assert len(r.content) == 500000
+        assert r.headers["content-type"] == "application/octet-stream"
+
+    def test_bitrate_test_bad_size_falls_back(self, client):
+        r = client.get("/playback/bitratetest", params={"Size": "abc"})
+        assert len(r.content) == 102400
+
+    @pytest.mark.parametrize("path", [
+        "/localization/cultures", "/Localization/Countries",
+        "/localization/parentalratings", "/localization/options",
+        "/userviews/groupingoptions", "/users/abc/groupingoptions",
+    ])
+    def test_list_shaped_endpoints_return_lists(self, client, path):
+        r = client.get(path)
+        assert r.status_code == 200
+        assert r.json() == []
+
+    def test_system_info_has_websocket_port(self, client):
+        assert isinstance(client.get("/system/info").json()["WebSocketPortNumber"], int)
+
+    def test_server_version_is_12x(self, anon_client):
+        # Findroid and other 12.x clients gate on the advertised version.
+        assert anon_client.get("/system/info/public").json()["Version"] == config.JELLYFIN_SERVER_VERSION
+        assert config.JELLYFIN_SERVER_VERSION.startswith("12.")

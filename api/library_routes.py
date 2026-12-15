@@ -596,14 +596,19 @@ async def endpoint_resume(request: Request):
 async def endpoint_search_hints(request: Request):
     response = await endpoint_items(request)
     data = json.loads(response.body.decode('utf-8'))
-    hints = [{"ItemId": item["Id"], "Name": item["Name"], "Type": item["Type"], "PrimaryImageTag": item.get("ImageTags", {}).get("Primary", "")} for item in data.get("Items", [])]
+    # Id, MediaType and Artists are required by the 12.x SDK (ItemId is deprecated but kept).
+    hints = [{"Id": item["Id"], "ItemId": item["Id"], "Name": item["Name"], "Type": item["Type"],
+              "MediaType": item.get("MediaType") or "Unknown", "Artists": [],
+              "PrimaryImageTag": item.get("ImageTags", {}).get("Primary", "")} for item in data.get("Items", [])]
     
     search_term = _get_query_param(request, "SearchTerm", "").lower()
     if search_term:
         all_tags = await stash_client.get_all_tags()
         for t in all_tags:
             if search_term in t.get("name", "").lower(): 
-                hints.append({"ItemId": encode_id("tag", str(t.get("id"))), "Name": t.get("name", ""), "Type": "Genre"})
+                tag_item_id = encode_id("tag", str(t.get("id")))
+                hints.append({"Id": tag_item_id, "ItemId": tag_item_id, "Name": t.get("name", ""), "Type": "Genre",
+                              "MediaType": "Unknown", "Artists": []})
                 
     return JSONResponse({"SearchHints": hints, "TotalRecordCount": len(hints)})
 

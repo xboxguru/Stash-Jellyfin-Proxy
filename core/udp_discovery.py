@@ -31,7 +31,7 @@ class JellyfinDiscoveryProtocol(asyncio.DatagramProtocol):
                 "EndpointAddress": f"http://{bind_ip}:{getattr(config, 'PROXY_PORT', 8096)}",
                 "Id": getattr(config, "SERVER_ID", "stash-proxy"), 
                 "Name": getattr(config, "SERVER_NAME", "Stash Proxy"),
-                "Version": "10.11.6" 
+                "Version": config.JELLYFIN_SERVER_VERSION,
             }
             logger.trace(f"Answering discovery ping from {addr[0]} with response IP {bind_ip}")
             self.transport.sendto(json.dumps(response).encode('utf-8'), addr)

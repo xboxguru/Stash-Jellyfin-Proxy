@@ -15,6 +15,10 @@ else:
 
 # Default Configuration
 APP_VERSION = os.getenv("APP_VERSION", "v2.1-dev")
+# Jellyfin server version the proxy reports to clients (System/Info, UDP
+# discovery). Keep it in step with the jellyfin-web tag in the Dockerfile:
+# clients such as Findroid gate on it.
+JELLYFIN_SERVER_VERSION = "12.4.0"
 STASH_URL = "https://stash:9999"
 STASH_API_KEY = ""
 PROXY_API_KEY = ""  

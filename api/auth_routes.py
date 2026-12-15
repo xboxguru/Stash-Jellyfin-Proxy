@@ -3,8 +3,9 @@ import uuid
 import random
 import time
 import os
+import ipaddress
 from datetime import datetime, timezone
-from starlette.responses import JSONResponse, PlainTextResponse, Response
+from starlette.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 from starlette.requests import Request
 import config
 from core.redact import redact
@@ -217,7 +218,7 @@ async def endpoint_system_info_public(request: Request):
     return JSONResponse({
         "LocalAddress": f"http://{host}",
         "ServerName": getattr(config, "SERVER_NAME", "Stash Proxy"),
-        "Version": "10.11.6", "ProductName": "Jellyfin Server", "OperatingSystem": "Linux",
+        "Version": config.JELLYFIN_SERVER_VERSION, "ProductName": "Jellyfin Server", "OperatingSystem": "Linux",
         "Id": getattr(config, "SERVER_ID", "stash-proxy-unique-id"), "StartupWizardCompleted": True   
     })
 
@@ -226,12 +227,67 @@ async def endpoint_system_info(request: Request):
     return JSONResponse({
         "LocalAddress": f"{request.url.scheme}://{host}",
         "ServerName": getattr(config, "SERVER_NAME", "Stash Proxy") or "Stash Proxy",
-        "Version": "10.11.6", "ProductName": "Jellyfin Server", "OperatingSystem": "Linux",
-        "Id": getattr(config, "SERVER_ID", "stash-proxy-server-id-01"), "StartupWizardCompleted": True   
+        "Version": config.JELLYFIN_SERVER_VERSION, "ProductName": "Jellyfin Server", "OperatingSystem": "Linux",
+        "Id": getattr(config, "SERVER_ID", "stash-proxy-server-id-01"), "StartupWizardCompleted": True,
+        # jellyfin-web 10.10+ iterates CastReceiverApplications on the Playback
+        # settings page; a missing field throws "undefined is not iterable".
+        # These are Jellyfin's stock Chromecast receivers.
+        "CastReceiverApplications": [
+            {"Id": "F007D354", "Name": "Stable"},
+            {"Id": "6F511C87", "Name": "Unstable"},
+        ],
+        "HasPendingRestart": False, "IsShuttingDown": False,
+        "SupportsLibraryMonitor": False, "CanSelfRestart": False,
+        "CanLaunchWebBrowser": False, "HasUpdateAvailable": False,
+        "WebSocketPortNumber": int(getattr(config, "PROXY_PORT", 8096) or 8096),
     })
 
 async def endpoint_system_ping(request: Request):
     return PlainTextResponse("Jellyfin Server")
+
+async def endpoint_system_endpoint(request: Request):
+    """Tell the client whether it is on the server's network.
+
+    jellyfin-web 10.10+ skips its bitrate probe and allows LAN direct play
+    only when IsInNetwork is true. Without this route the blackhole answers
+    `{}`, every client counts as remote, and the bitrate probe can cap
+    "Auto" quality at a tiny bitrate.
+    """
+    from api.middleware import get_client_ip
+    try:
+        addr = ipaddress.ip_address(get_client_ip(request.scope))
+        is_local = addr.is_loopback
+        in_network = addr.is_private or addr.is_loopback or addr.is_link_local
+    except ValueError:
+        is_local = in_network = False
+    return JSONResponse({"IsLocal": is_local, "IsInNetwork": in_network})
+
+_BITRATE_TEST_MAX_BYTES = 100_000_000  # Jellyfin's own cap
+_BITRATE_TEST_CHUNK = os.urandom(64 * 1024)  # incompressible filler
+
+async def endpoint_bitrate_test(request: Request):
+    """Send `Size` bytes so the client can measure throughput (as Jellyfin does)."""
+    try:
+        size = int(request.query_params.get("size") or request.query_params.get("Size") or 102400)
+    except ValueError:
+        size = 102400
+    size = max(1, min(size, _BITRATE_TEST_MAX_BYTES))
+
+    async def body():
+        remaining = size
+        while remaining > 0:
+            n = min(remaining, len(_BITRATE_TEST_CHUNK))
+            yield _BITRATE_TEST_CHUNK[:n]
+            remaining -= n
+
+    return StreamingResponse(body(), media_type="application/octet-stream",
+                             headers={"Content-Length": str(size), "Cache-Control": "no-store"})
+
+async def endpoint_empty_json_list(request: Request):
+    """List-shaped endpoints the proxy has no data for (cultures, countries,
+    parental ratings, grouping options). The web client iterates these, so
+    the blackhole's `{}` crashes pages such as Playback settings."""
+    return JSONResponse([])
 
 async def endpoint_branding_configuration(request: Request):
     return JSONResponse({})

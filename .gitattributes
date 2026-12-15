@@ -1,0 +1,4 @@
+# Shell scripts run inside the Linux container: a CRLF checkout (Windows
+# core.autocrlf=true) breaks the shebang ("exec /docker-entrypoint.sh: no such
+# file or directory").
+*.sh text eol=lf

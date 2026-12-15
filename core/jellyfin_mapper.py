@@ -138,6 +138,51 @@ _LANG_NAMES = {
     "kor": "Korean", "rus": "Russian", "ara": "Arabic", "und": "Unknown",
 }
 
+# --- Jellyfin 12.x SDK completeness -------------------------------------------
+# The Kotlin SDK (Findroid and other native clients) fails a whole response if
+# any non-nullable field in the 12.x OpenAPI schema is missing ("Field
+# 'IsOriginal' is required ... but it was missing"). Every MediaSource and
+# MediaStream we emit goes through these so the required set lives in one place.
+_SDK_STREAM_DEFAULTS = {
+    "IsInterlaced": False, "IsDefault": False, "IsForced": False,
+    "IsHearingImpaired": False, "IsOriginal": False, "IsExternal": False,
+    "IsTextSubtitleStream": False, "SupportsExternalStream": False,
+    "AudioSpatialFormat": "None",
+}
+_SDK_SOURCE_DEFAULTS = {
+    "Protocol": "File", "Type": "Default", "IsRemote": False,
+    "ReadAtNativeFramerate": False, "IgnoreDts": False, "IgnoreIndex": False,
+    "GenPtsInput": False, "SupportsTranscoding": False, "SupportsDirectStream": False,
+    "SupportsDirectPlay": False, "IsInfiniteStream": False,
+    "UseMostCompatibleTranscodingProfile": False, "RequiresOpening": False,
+    "RequiresClosing": False, "RequiresLooping": False, "SupportsProbing": False,
+    "TranscodingSubProtocol": "http", "HasSegments": False,
+}
+
+
+def sdk_complete_stream(stream: dict) -> dict:
+    """Fill the MediaStream fields the 12.x SDK requires (in place)."""
+    for k, v in _SDK_STREAM_DEFAULTS.items():
+        if stream.get(k) is None:
+            stream[k] = v
+    is_video = stream.get("Type") == "Video"
+    if stream.get("VideoRange") is None:
+        stream["VideoRange"] = "SDR" if is_video else "Unknown"
+    if stream.get("VideoRangeType") is None:
+        stream["VideoRangeType"] = "SDR" if is_video else "Unknown"
+    return stream
+
+
+def sdk_complete_media_source(source: dict) -> dict:
+    """Fill the MediaSourceInfo fields (and its streams) the 12.x SDK requires (in place)."""
+    for k, v in _SDK_SOURCE_DEFAULTS.items():
+        if source.get(k) is None:
+            source[k] = v
+    for stream in source.get("MediaStreams") or []:
+        sdk_complete_stream(stream)
+    return source
+
+
 def _build_subtitle_streams(item_id: str, captions: list) -> list:
     streams = []
     for i, cap in enumerate(captions):
@@ -225,7 +270,7 @@ def _build_media_sources(item_id: str, path: str, files: list, runtime_ticks: in
         play_path = "directplay (forced-transcode on demand)" if forced_transcode else "directplay-only"
 
     logger.info(f"PlaybackInfo MediaSource: item={item_id} play_path={play_path} codec={v_codec}/{container} forced_transcode={forced_transcode} force_transcode_only={force_transcode_only}")
-    return [media_source]
+    return [sdk_complete_media_source(media_source)]
 
 def _build_people(performers: list, cache_version: int, fake_blurhash: str) -> list:
     people_list = []
