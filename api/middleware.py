@@ -45,6 +45,21 @@ def _ip_matches(client_ip: str, entries: list) -> bool:
         pass
     return False
 
+def get_arrival_port(request):
+    """The port the connection actually arrived on: the listener (8096 proxy /
+    8097 UI), not the Host header.
+
+    Behind a reverse proxy the Host header is the public name with no port
+    (e.g. sjp.example.com), so request.url.port says nothing about which
+    listener took the request. scope["server"] is the bound socket. Fall back
+    to the Host-derived port only when the server sets no "server" entry.
+    """
+    server = request.scope.get("server")
+    if server and len(server) > 1 and server[1] is not None:
+        return int(server[1])
+    return request.url.port
+
+
 def get_client_ip(scope) -> str:
     """Extract client IP safely, accounting for reverse proxies."""
     client = scope.get("client")

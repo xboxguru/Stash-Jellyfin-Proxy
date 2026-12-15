@@ -4,11 +4,12 @@ import datetime, time
 import secrets
 import psutil
 import ipaddress
-from starlette.responses import JSONResponse, HTMLResponse, PlainTextResponse
+from starlette.responses import JSONResponse, HTMLResponse, PlainTextResponse, RedirectResponse
 from starlette.requests import Request
 from starlette.templating import Jinja2Templates
 import config
 from core.redact import redact
+from api.middleware import get_arrival_port
 import state  # Required for IP and Session management
 from core import stash_client
 
@@ -59,10 +60,20 @@ def _record_login_failure(client_ip: str):
         state.login_attempts = {}
     state.login_attempts.setdefault(client_ip, []).append(time.time())
 
+async def root_router(request: Request):
+    """GET / : the admin page on the UI listener, jellyfin-web on the proxy listener.
+
+    Decided by the port the connection arrived on, not the Host header, so it
+    holds behind a reverse proxy whose Host carries no port.
+    """
+    if get_arrival_port(request) == getattr(config, "UI_PORT", 8097):
+        return await serve_index(request)
+    return RedirectResponse(url="/web/index.html", status_code=302)
+
 async def serve_index(request: Request):
     """Serves the modular HTML dashboard using Jinja2."""
     proxy_port = getattr(config, "PROXY_PORT", 8096)
-    if request.url.port == proxy_port and proxy_port != getattr(config, "UI_PORT", 8097):
+    if get_arrival_port(request) == proxy_port and proxy_port != getattr(config, "UI_PORT", 8097):
         return PlainTextResponse("Stash-Jellyfin Proxy API is running. (No Web Client available)", status_code=200)
 
     context = {

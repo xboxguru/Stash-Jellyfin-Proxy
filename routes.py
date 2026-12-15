@@ -56,15 +56,8 @@ async def _dummy_websocket(websocket: WebSocket):
         ka_task.cancel()
 
 
-async def _root_router(request: Request):
-    ui_port = getattr(config, "UI_PORT", 8097)
-    if request.url.port == ui_port:
-        return await ui_routes.serve_index(request)
-    return RedirectResponse(url="/web/index.html", status_code=302)
-
-
 routes = [
-    Route("/", _root_router, methods=["GET"]),
+    Route("/", ui_routes.root_router, methods=["GET"]),
     Route("/favicon.ico", lambda r: RedirectResponse(url="/web/favicon.ico", status_code=302), methods=["GET"]),
 
     Route("/api/config", ui_routes.api_get_config, methods=["GET"]),
