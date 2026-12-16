@@ -500,9 +500,29 @@ async def _handle_library_browse(request: Request, query: JellyfinItemQuery):
 
     return JSONResponse({"Items": jellyfin_items, "TotalRecordCount": total_count, "StartIndex": query.start_index})
 
+# Search terms this short return nothing without querying Stash. Apps search on
+# every keystroke, and a 1-2 letter term matches most of the library: a full
+# Stash query per keypress for results nobody reads. Silo uses the same floor.
+SEARCH_MIN_TERM_LENGTH = 3
+
+
+def search_term_too_short(term) -> bool:
+    """A non-empty term shorter than the floor (empty = browse, not search)."""
+    trimmed = str(term or "").strip()
+    return bool(trimmed) and len(trimmed) < SEARCH_MIN_TERM_LENGTH
+
+
+def _empty_items(start_index: int = 0) -> JSONResponse:
+    return JSONResponse({"Items": [], "TotalRecordCount": 0, "StartIndex": start_index})
+
+
 async def endpoint_items(request: Request):
     query = _parse_item_query(request)
-    
+
+    if search_term_too_short(query.search_term):
+        logger.debug(f"Search term {query.search_term!r} under {SEARCH_MIN_TERM_LENGTH} characters: no results")
+        return _empty_items(query.start_index)
+
     if query.search_term and (query.item_types or query.media_types): 
         logger.debug(f"Router -> Global Search Hit. Term: '{query.search_term}'")
         return await _handle_global_search(query.search_term, query.item_types, query.media_types, query.exclude_types, query.start_index, query.original_limit)
@@ -594,6 +614,8 @@ async def endpoint_resume(request: Request):
     return JSONResponse({"Items": items, "TotalRecordCount": len(items), "StartIndex": 0})
 
 async def endpoint_search_hints(request: Request):
+    if search_term_too_short(_get_query_param(request, "SearchTerm", "")):
+        return JSONResponse({"SearchHints": [], "TotalRecordCount": 0})
     response = await endpoint_items(request)
     data = json.loads(response.body.decode('utf-8'))
     # Id, MediaType and Artists are required by the 12.x SDK (ItemId is deprecated but kept).
