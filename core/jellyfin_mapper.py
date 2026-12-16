@@ -6,6 +6,7 @@ import re
 import unicodedata
 from typing import Dict, Any
 import config
+from core.device_profile import client_can_direct_play, stash_transcode_resolution
 
 logger = logging.getLogger(__name__)
 
@@ -210,7 +211,11 @@ def _build_subtitle_streams(item_id: str, captions: list) -> list:
         })
     return streams
 
-def _build_media_sources(item_id: str, path: str, files: list, runtime_ticks: int, title: str, captions: list = None, vertical: bool = False, force_transcode_only: bool = False) -> list:
+def _build_media_sources(item_id: str, path: str, files: list, runtime_ticks: int, title: str, captions: list = None, vertical: bool = False, force_transcode_only: bool = False, playback: dict | None = None) -> list:
+    """``playback`` (PlaybackInfo only): {"device_profile": dict, "max_bitrate": int}
+    from the client's request — lets a client that lists the file's container and
+    codecs in its DirectPlayProfiles direct-play it, and sizes Stash transcodes to
+    the client's bitrate cap."""
     if not path or not files: return []
     file_data = files[0]
     v_codec = str(file_data.get("video_codec") or "h264").lower()
@@ -234,6 +239,15 @@ def _build_media_sources(item_id: str, path: str, files: list, runtime_ticks: in
 
     forced_transcode = getattr(config, "ENABLE_FORCED_TRANSCODE", True)
     transcode_url = f"/Videos/{item_id}/master.m3u8"
+    playback = playback or {}
+    stash_res = stash_transcode_resolution(playback.get("max_bitrate"), file_data.get("height"))
+    if stash_res:
+        transcode_url += f"?StashResolution={stash_res}"
+    client_direct_play = (
+        needs_transcode and not vertical and not force_transcode_only
+        and client_can_direct_play(playback.get("device_profile"), container, v_codec, a_codec,
+                                   file_data.get("bit_rate"))
+    )
 
     if vertical:
         # Vertical Multi-View: always drive the triptych compositor.  Advertise an
@@ -243,6 +257,13 @@ def _build_media_sources(item_id: str, path: str, files: list, runtime_ticks: in
         # PlaybackInfo overrides this with a session-scoped URL when it runs first.
         media_source.update({"SupportsDirectPlay": False, "SupportsDirectStream": False, "TranscodingUrl": transcode_url, "TranscodingSubProtocol": "hls", "TranscodingContainer": "ts"})
         play_path = "forced-hls (vertical)"
+    elif client_direct_play:
+        # Not browser-safe, but the client's DeviceProfile lists this container +
+        # codecs as direct-playable (e.g. MKV on ExoPlayer) — skip the transcode.
+        # static=true tells endpoint_stream to send the original file instead of
+        # redirecting to master.m3u8.
+        media_source.update({"SupportsDirectPlay": True, "SupportsDirectStream": True, "DirectStreamUrl": f"/Videos/{item_id}/stream?static=true", "TranscodingSubProtocol": "http"})
+        play_path = "directplay (client DeviceProfile)"
     elif needs_transcode:
         # Incompatible codec/container — direct play disabled, HLS transcode only (unchanged).
         media_source.update({"SupportsDirectPlay": False, "SupportsDirectStream": False, "TranscodingUrl": transcode_url, "TranscodingSubProtocol": "hls", "TranscodingContainer": "ts"})
@@ -269,7 +290,7 @@ def _build_media_sources(item_id: str, path: str, files: list, runtime_ticks: in
         media_source.update({"SupportsDirectPlay": True, "SupportsDirectStream": True, "DirectStreamUrl": f"/Videos/{item_id}/stream", "TranscodingSubProtocol": "http"})
         play_path = "directplay (forced-transcode on demand)" if forced_transcode else "directplay-only"
 
-    logger.info(f"PlaybackInfo MediaSource: item={item_id} play_path={play_path} codec={v_codec}/{container} forced_transcode={forced_transcode} force_transcode_only={force_transcode_only}")
+    logger.info(f"PlaybackInfo MediaSource: item={item_id} play_path={play_path} codec={v_codec}/{container} forced_transcode={forced_transcode} force_transcode_only={force_transcode_only} stash_resolution={stash_res or 'ORIGINAL'}")
     return [sdk_complete_media_source(media_source)]
 
 def _build_people(performers: list, cache_version: int, fake_blurhash: str) -> list:
@@ -326,7 +347,7 @@ def _build_studios(studio_obj: dict, cache_version: int, fake_blurhash: str) -> 
         studio_item.update({"PrimaryImageTag": s_tag, "ImageTags": {"Primary": s_tag}, "ImageBlurHashes": {"Primary": {s_tag: fake_blurhash}}})
     return [studio_item]
 
-def format_jellyfin_item(scene: Dict[str, Any], parent_id: str = None, vertical: bool = False, force_transcode_only: bool = False) -> Dict[str, Any]:
+def format_jellyfin_item(scene: Dict[str, Any], parent_id: str = None, vertical: bool = False, force_transcode_only: bool = False, playback: dict | None = None) -> Dict[str, Any]:
     raw_id = str(scene.get("id"))
     # Vertical-library items get a 'vscene-' id so playback triggers the compositor;
     # decode_id() normalizes it back to 'scene-' everywhere else (see is_vertical_id).
@@ -362,7 +383,7 @@ def format_jellyfin_item(scene: Dict[str, Any], parent_id: str = None, vertical:
         "ImageBlurHashes": {"Primary": {primary_tag: fake_blurhash}, "Thumb": {primary_tag: fake_blurhash}, "Backdrop": {backdrop_tag: fake_blurhash}},
         "RunTimeTicks": runtime_ticks, "Width": (files[0].get("width") or 0) if files else 0, "Height": (files[0].get("height") or 0) if files else 0,
         "Trickplay": _build_trickplay_dict(item_id, runtime_ticks, files),
-        "MediaSources": _build_media_sources(item_id, path, files, runtime_ticks, title, scene.get("captions"), vertical=vertical, force_transcode_only=force_transcode_only),
+        "MediaSources": _build_media_sources(item_id, path, files, runtime_ticks, title, scene.get("captions"), vertical=vertical, force_transcode_only=force_transcode_only, playback=playback),
         "People": _build_people(scene.get("performers") or [], cache_version, fake_blurhash),
         "Studios": _build_studios(scene.get("studio"), cache_version, fake_blurhash),
         "UserData": {

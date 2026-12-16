@@ -44,6 +44,8 @@ async def endpoint_playback_info(request: Request):
     # client actually reaches the transcode path.  Otherwise it keeps our dual-advertised
     # DirectPlay support and direct-plays, never fetching the TranscodingUrl (§2.3.1 finding).
     force_transcode_only = False
+    _body: dict = {}
+    _dp: dict = {}
     if request.method == "POST":
         try:
             _raw = await request.body()
@@ -103,11 +105,43 @@ async def endpoint_playback_info(request: Request):
     # Transcoding" sends false — so honoring the flag disables DirectPlay solely on explicit
     # client request, leaving normal playback untouched.
     logger.info(f"F2 decision: item={raw_item_id!r} force_transcode_only={force_transcode_only}")
-    jellyfin_item = jellyfin_mapper.format_jellyfin_item(scene, force_transcode_only=force_transcode_only)
+    playback = {
+        "device_profile": _dp if isinstance(_dp, dict) else {},
+        "max_bitrate": _first_int(
+            _query_ci(request, "maxstreamingbitrate"),
+            _body.get("MaxStreamingBitrate") if isinstance(_body, dict) else None,
+            (_dp or {}).get("MaxStreamingBitrate") if isinstance(_dp, dict) else None,
+        ),
+    }
+    jellyfin_item = jellyfin_mapper.format_jellyfin_item(scene, force_transcode_only=force_transcode_only,
+                                                         playback=playback)
     return JSONResponse({
         "MediaSources": jellyfin_item.get("MediaSources", []),
         "PlaySessionId": f"stash_{raw_id}"
     })
+
+def _query_ci(request: Request, name: str):
+    """A query parameter, ignoring the client's casing."""
+    from api.middleware import query_param
+    return query_param(request, name)
+
+
+def _first_int(*values):
+    for v in values:
+        try:
+            if v is not None and int(v) > 0:
+                return int(v)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _stash_resolution_param(request: Request) -> str | None:
+    """The StashResolution our TranscodingUrl carries (validated), or None."""
+    from core.device_profile import VALID_STASH_RESOLUTIONS
+    value = (_query_ci(request, "stashresolution") or _query_ci(request, "resolution") or "").upper()
+    return value if value in VALID_STASH_RESOLUTIONS and value != "ORIGINAL" else None
+
 
 def _requires_transcode(scene: dict) -> bool:
     if not scene or not scene.get("files"): 
@@ -122,10 +156,17 @@ def _requires_transcode(scene: dict) -> bool:
     
     return (v_codec and v_codec not in safe_codecs) or (container and container not in safe_containers)
 
-async def _rewrite_hls_playlist(stash_base: str, raw_id: str, item_id: str) -> Response:
+async def _rewrite_hls_playlist(stash_base: str, raw_id: str, item_id: str,
+                                resolution: str | None = None) -> Response:
     # Key-free URL: stream_client sends the ApiKey header, so Stash's playlist also
-    # comes back without apikey= on its segment lines.
+    # comes back without apikey= on its segment lines.  `resolution` (a Stash
+    # StreamingResolutionEnum) downsizes the transcode; Stash keys its segments by
+    # it, so our segment URLs carry it too.
     stash_m3u8_url = f"{stash_base}/scene/{raw_id}/stream.m3u8"
+    seg_query = ""
+    if resolution:
+        stash_m3u8_url += f"?resolution={resolution}"
+        seg_query = f"?resolution={resolution}"
     # §2.8 — record the resolved Stash transcode URL we proxy to.
     logger.info(f"HLS: proxying Stash transcode scene={raw_id} -> {stash_m3u8_url}")
     
@@ -135,7 +176,7 @@ async def _rewrite_hls_playlist(stash_base: str, raw_id: str, item_id: str) -> R
             # Segment lines become proxy paths (upstream query dropped); tag lines
             # keep their content but any URI="..." attribute loses apikey params.
             rewritten_lines = [
-                f"/Videos/{item_id}/hls/{line.split('?')[0].split('/')[-1]}"
+                f"/Videos/{item_id}/hls/{line.split('?')[0].split('/')[-1]}{seg_query}"
                 if line.strip() and not line.startswith("#")
                 else _URI_ATTR_RE.sub(lambda m: f'URI="{strip_apikey(m.group(1))}"', line)
                 for line in m3u8_resp.text.splitlines()
@@ -293,9 +334,13 @@ async def endpoint_stream(request: Request):
             f"{('?' + request.url.query) if request.url.query else ''} "
             f"needs_transcode={needs_transcode} forced_enabled={forced_enabled}"
         )
-        return await _rewrite_hls_playlist(stash_base, raw_id, item_id)
+        return await _rewrite_hls_playlist(stash_base, raw_id, item_id,
+                                           resolution=_stash_resolution_param(request))
 
-    if needs_transcode:
+    # static=true: the client is direct-playing the original file (PlaybackInfo
+    # granted it from the client's DeviceProfile) — never bounce it to HLS.
+    is_static = str(_query_ci(request, "static") or "").lower() == "true"
+    if needs_transcode and not is_static:
         # Incompatible file requested without an .m3u8 extension — redirect the strict client
         # to the explicit master.m3u8 so it fetches HLS instead of raw (broken) passthrough.
         logger.debug(f"Redirecting strict client to explicit .m3u8 URL for scene {raw_id}")
@@ -342,4 +387,7 @@ async def endpoint_hls_segment(request: Request):
     
     stash_base = config.get_stash_base()
     stash_segment_url = f"{stash_base}/scene/{raw_id}/stream.m3u8/{segment}"
+    resolution = _stash_resolution_param(request)
+    if resolution:
+        stash_segment_url += f"?resolution={resolution}"
     return await _stream_passthrough(stash_segment_url, request)
