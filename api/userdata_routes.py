@@ -30,7 +30,7 @@ def _register_new_stream(session_id: str, item_id: str, title: str, performer: s
     
     state.active_streams.append({
         "id": session_id, "item_id": item_id, "title": title, "performer": performer,
-        "runtime_ticks": runtime_ticks, "last_ticks": playback_ticks,
+        "runtime_ticks": runtime_ticks, "last_ticks": playback_ticks, "max_ticks": playback_ticks,
         "started": int(time.time()), "last_ping": int(time.time()), 
         "user": user, "clientIp": client_ip, "clientType": client_type
     })
@@ -75,7 +75,12 @@ async def endpoint_sessions_playing(request: Request):
             _register_new_stream(session_id, item_id, title, performer, runtime_ticks, playback_ticks, user, client_ip, client_type)
         else:
             logger.debug(f"Stream progress update: {session_id} @ {playback_ticks} ticks")
-            stream["last_ticks"] = max(stream.get("last_ticks", 0), playback_ticks)
+            # last_ticks = the latest position (where to resume); max_ticks = the
+            # furthest reached (whether it counts as watched). A 0 report — some
+            # apps send one while tearing down — keeps the last real position.
+            if playback_ticks > 0:
+                stream["last_ticks"] = playback_ticks
+            stream["max_ticks"] = max(stream.get("max_ticks", 0), stream.get("last_ticks", 0), playback_ticks)
             stream["last_ping"] = int(time.time())
             if not stream.get("runtime_ticks") and runtime_ticks > 0:
                 stream["runtime_ticks"] = runtime_ticks
@@ -121,7 +126,14 @@ async def endpoint_sessions_stopped(request: Request):
                 
                 if item_id.startswith("scene-"):
                     raw_id = item_id.replace("scene-", "")
-                    playback_ticks = max(float(data.get("PlaybackPositionTicks") or data.get("PositionTicks") or 0), float(stream.get("last_ticks", 0)))
+                    # Resume where the viewer stopped (the stop report, or the last
+                    # progress report when the app sends 0 on stop) — not the furthest
+                    # point, which made a rewind-then-stop resume near the end.
+                    # "Watched" still counts the furthest point reached: reaching 90%
+                    # and then rewinding still marks the scene played.
+                    reported_ticks = float(data.get("PlaybackPositionTicks") or data.get("PositionTicks") or 0)
+                    playback_ticks = reported_ticks if reported_ticks > 0 else float(stream.get("last_ticks", 0))
+                    furthest_ticks = max(playback_ticks, float(stream.get("max_ticks", 0)), float(stream.get("last_ticks", 0)))
                     runtime_ticks = float(data.get("RunTimeTicks") or data.get("Item", {}).get("RunTimeTicks") or stream.get("runtime_ticks", 0))
                     
                     if runtime_ticks <= 0:
@@ -129,6 +141,9 @@ async def endpoint_sessions_stopped(request: Request):
                         if scene and scene.get("files"): runtime_ticks = float(scene["files"][0].get("duration", 0) * 10000000)
                     
                     should_mark_played, resume_time_sec = _evaluate_playback_action(playback_ticks, runtime_ticks)
+                    if not should_mark_played and _evaluate_playback_action(furthest_ticks, runtime_ticks)[0]:
+                        should_mark_played = True
+                        resume_time_sec = 0.0  # watched: start over next time, as when finished
                     
                     if should_mark_played:
                         bg_tasks.add_task(stash_client.increment_play_count, raw_id)
@@ -251,10 +266,13 @@ async def prune_and_salvage_zombie_streams():
                 raw_id = item_id.replace("scene-", "")
                 try:
                     last_ticks = float(s.get("last_ticks", 0))
+                    furthest_ticks = max(last_ticks, float(s.get("max_ticks", 0)))
                     runtime_ticks = float(s.get("runtime_ticks", 0))
                     
                     if runtime_ticks > 0:
                         should_mark_played, resume_seconds = _evaluate_playback_action(last_ticks, runtime_ticks)
+                        if not should_mark_played and _evaluate_playback_action(furthest_ticks, runtime_ticks)[0]:
+                            should_mark_played = True
                         
                         if should_mark_played:
                             logger.debug(f"Salvaging watch status for crashed stream {s.get('id')}")

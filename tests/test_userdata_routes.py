@@ -129,12 +129,24 @@ class TestSessionsPlaying:
         assert len(state.active_streams) == 1
         assert state.active_streams[0]["last_ticks"] == 5_000_000
 
-    def test_ticks_never_go_backward(self, client):
+    def test_seek_backward_tracks_latest_and_furthest(self, client):
+        # last_ticks follows the viewer (resume point); max_ticks keeps the furthest
+        # point reached (whether it counts as watched).
         scene = make_scene()
         payload = self._scene_payload(ticks=5_000_000)
         with patch("core.stash_client.get_scene", new=AsyncMock(return_value=scene)):
             client.post("/sessions/playing", json=payload)
             payload["PlaybackPositionTicks"] = 1_000_000  # seek backward
+            client.post("/sessions/playing", json=payload)
+        assert state.active_streams[0]["last_ticks"] == 1_000_000
+        assert state.active_streams[0]["max_ticks"] == 5_000_000
+
+    def test_zero_report_keeps_last_position(self, client):
+        scene = make_scene()
+        payload = self._scene_payload(ticks=5_000_000)
+        with patch("core.stash_client.get_scene", new=AsyncMock(return_value=scene)):
+            client.post("/sessions/playing", json=payload)
+            payload["PlaybackPositionTicks"] = 0
             client.post("/sessions/playing", json=payload)
         assert state.active_streams[0]["last_ticks"] == 5_000_000
 
@@ -169,6 +181,35 @@ class TestSessionsStopped:
              patch("core.stash_client.update_resume_time", new=AsyncMock()):
             client.post("/sessions/playing/stopped", json=self._stopped_payload(ticks=9_500_000))
         mock_inc.assert_called_once_with("123")
+
+    def test_rewind_then_stop_resumes_where_stopped(self, client):
+        state.active_streams = [{"id": "sess-abc", "item_id": "scene-123", "last_ticks": 2_000_000,
+                                 "max_ticks": 6_000_000, "runtime_ticks": 10_000_000, "started": 0, "last_ping": 0}]
+        mock_resume, mock_inc = AsyncMock(), AsyncMock()
+        with patch("core.stash_client.increment_play_count", new=mock_inc), \
+             patch("core.stash_client.update_resume_time", new=mock_resume):
+            client.post("/sessions/playing/stopped", json=self._stopped_payload(ticks=2_000_000))
+        assert mock_resume.call_args[0][1] == pytest.approx(0.2, abs=0.01)
+        mock_inc.assert_not_called()
+
+    def test_reaching_90_percent_then_rewinding_still_counts_as_watched(self, client):
+        state.active_streams = [{"id": "sess-abc", "item_id": "scene-123", "last_ticks": 2_000_000,
+                                 "max_ticks": 9_500_000, "runtime_ticks": 10_000_000, "started": 0, "last_ping": 0}]
+        mock_resume, mock_inc = AsyncMock(), AsyncMock()
+        with patch("core.stash_client.increment_play_count", new=mock_inc), \
+             patch("core.stash_client.update_resume_time", new=mock_resume):
+            client.post("/sessions/playing/stopped", json=self._stopped_payload(ticks=2_000_000))
+        mock_inc.assert_called_once_with("123")
+        assert mock_resume.call_args[0][1] == 0.0
+
+    def test_zero_stop_report_falls_back_to_last_progress(self, client):
+        state.active_streams = [{"id": "sess-abc", "item_id": "scene-123", "last_ticks": 4_000_000,
+                                 "max_ticks": 4_000_000, "runtime_ticks": 10_000_000, "started": 0, "last_ping": 0}]
+        mock_resume = AsyncMock()
+        with patch("core.stash_client.increment_play_count", new=AsyncMock()), \
+             patch("core.stash_client.update_resume_time", new=mock_resume):
+            client.post("/sessions/playing/stopped", json=self._stopped_payload(ticks=0))
+        assert mock_resume.call_args[0][1] == pytest.approx(0.4, abs=0.01)
 
     def test_resume_time_saved_when_under_90_percent(self, client):
         state.active_streams = [{
