@@ -46,6 +46,9 @@ async def _dummy_websocket(websocket: WebSocket):
             await asyncio.sleep(25)
 
     ka_task = asyncio.create_task(_keepalive())
+    # Live UserDataChanged (watched / resume / favorite) pushes — core.userdata_events.
+    from core import userdata_events
+    userdata_events.register(websocket)
     try:
         while True:
             msg = await websocket.receive_text()
@@ -53,6 +56,7 @@ async def _dummy_websocket(websocket: WebSocket):
     except Exception:
         pass
     finally:
+        userdata_events.unregister(websocket)
         ka_task.cancel()
 
 

@@ -416,6 +416,24 @@ def _with_cached_probe(playback: dict | None, scene: dict) -> dict:
     return playback
 
 
+def build_user_data(scene: Dict[str, Any], item_id: str) -> dict:
+    """An item's Jellyfin UserData from its Stash scene — shared by item
+    responses and the WebSocket's UserDataChanged (core.userdata_events)."""
+    resume_seconds = scene.get("resume_time") or 0
+    play_count = scene.get("play_count") or 0
+    user_data = {
+        "PlaybackPositionTicks": int(resume_seconds * 10000000),
+        "PlayCount": play_count,
+        "IsFavorite": ((scene.get("rating100") or 0) > 0) if getattr(config, "FAVORITE_ACTION", "o_counter").lower() == "rating" else ((scene.get("o_counter") or 0) > 0),
+        "Played": play_count > 0, "Key": hyphens(item_id), "ItemId": item_id,
+    }
+    files = scene.get("files") or []
+    duration = (files[0].get("duration") or 0) if files else 0
+    if resume_seconds and duration:
+        user_data["PlayedPercentage"] = round(min(100.0, resume_seconds / duration * 100), 2)
+    return user_data
+
+
 def format_jellyfin_item(scene: Dict[str, Any], parent_id: str = None, vertical: bool = False, force_transcode_only: bool = False, playback: dict | None = None) -> Dict[str, Any]:
     raw_id = str(scene.get("id"))
     # Vertical-library items get a 'vscene-' id so playback triggers the compositor;
@@ -457,12 +475,7 @@ def format_jellyfin_item(scene: Dict[str, Any], parent_id: str = None, vertical:
         "MediaSources": _build_media_sources(item_id, path, files, runtime_ticks, title, scene.get("captions"), vertical=vertical, force_transcode_only=force_transcode_only, playback=_with_cached_probe(playback, scene)),
         "People": _build_people(scene.get("performers") or [], cache_version, fake_blurhash),
         "Studios": _build_studios(scene.get("studio"), cache_version, fake_blurhash),
-        "UserData": {
-            "PlaybackPositionTicks": int((scene.get("resume_time") or 0) * 10000000),
-            "PlayCount": scene.get("play_count") or 0,
-            "IsFavorite": ((scene.get("rating100") or 0) > 0) if getattr(config, "FAVORITE_ACTION", "o_counter").lower() == "rating" else ((scene.get("o_counter") or 0) > 0),
-            "Played": (scene.get("play_count") or 0) > 0, "Key": hyphens(item_id), "ItemId": item_id
-        }
+        "UserData": build_user_data(scene, item_id),
     }
     
     # --- NEW: Map Stash Markers to Jellyfin Chapters (Path B - Router) ---

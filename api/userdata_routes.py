@@ -4,7 +4,7 @@ from starlette.responses import JSONResponse
 from starlette.requests import Request
 from starlette.background import BackgroundTasks
 import config
-from core import stash_client
+from core import stash_client, userdata_events
 from core.jellyfin_mapper import decode_id
 from api import handy_controller
 import state
@@ -148,6 +148,7 @@ async def endpoint_sessions_stopped(request: Request):
                     if should_mark_played:
                         bg_tasks.add_task(stash_client.increment_play_count, raw_id)
                     bg_tasks.add_task(stash_client.update_resume_time, raw_id, resume_time_sec)
+                    bg_tasks.add_task(userdata_events.publish_scene, raw_id)  # after the writes
                     
     except Exception as e: 
         logger.error(f"Error processing stopped session: {e}")
@@ -175,6 +176,7 @@ async def _toggle_play_state(request: Request, is_played: bool):
                 play_count = 0
                 bg_tasks.add_task(stash_client.reset_play_count, raw_id)
                 bg_tasks.add_task(stash_client.reset_activity, raw_id)
+            bg_tasks.add_task(userdata_events.publish_scene, raw_id)  # after the writes
 
     return JSONResponse({
         "IsFavorite": is_favorite,
@@ -202,6 +204,7 @@ async def _toggle_favorite_state(request: Request, is_favorite: bool):
             bg_tasks.add_task(stash_client.update_rating, raw_id, 100)
         elif action == "rating": 
             bg_tasks.add_task(stash_client.update_rating, raw_id, 100 if is_favorite else 0)
+        bg_tasks.add_task(userdata_events.publish_scene, raw_id)  # after the writes
         
         scene = await stash_client.get_scene(raw_id)
         if scene:

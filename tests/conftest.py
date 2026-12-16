@@ -201,6 +201,8 @@ def reset_state():
     state.quick_connect_sessions = {}
     from core.vertical_selection import clear_candidate_cache
     clear_candidate_cache()
+    from core import userdata_events
+    userdata_events.reset()
     yield
 
 
