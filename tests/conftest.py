@@ -117,7 +117,8 @@ def _build_app() -> AuthenticationMiddleware:
         Route("/users/{user_id}/favoriteitems/{item_id}", userdata_routes.endpoint_unmark_favorite, methods=["DELETE"]),
         Route("/useritems/{item_id}/userdata", userdata_routes.endpoint_update_userdata, methods=["POST"]),
     ]
-    return AuthenticationMiddleware(Starlette(routes=routes))
+    from core.etag import JsonETagMiddleware
+    return AuthenticationMiddleware(JsonETagMiddleware(Starlette(routes=routes)))
 
 
 # Built once for the whole session; config/state are reset per test by autouse fixtures.

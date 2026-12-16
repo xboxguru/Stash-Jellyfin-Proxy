@@ -250,7 +250,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-asgi_app = AuthenticationMiddleware(app)
+from core.etag import JsonETagMiddleware
+
+# Inside auth: only authenticated responses are fingerprinted.
+asgi_app = AuthenticationMiddleware(JsonETagMiddleware(app))
 
 async def background_pruner():
     while True:

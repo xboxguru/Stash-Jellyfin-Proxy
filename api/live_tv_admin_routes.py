@@ -70,7 +70,7 @@ async def endpoint_stash_tag_image(request: Request):
         return Response(status_code=400)
     url = f"{config.get_stash_base()}/tag/{tag_id}/image"
     from api.image_routes import _proxy_image  # image_client adds the ApiKey header
-    return await _proxy_image(url)
+    return await _proxy_image(request, url)
 
 
 async def endpoint_channel_logo_set_from_tag(request: Request):
@@ -458,13 +458,13 @@ async def endpoint_channel_logo_get(request: Request):
     ch = next((c for c in channels if c["tvg_id"] == tvg_id), None)
     if ch and ch.get("logo"):
         from api.image_routes import _proxy_image
-        return await _proxy_image(ch["logo"])
+        return await _proxy_image(request, ch["logo"])
 
     tunarr_channels = _m3u_cache.get("data") or []
     tunarr_ch = next((c for c in tunarr_channels if c["tvg_id"] == tvg_id), None)
     if tunarr_ch and tunarr_ch.get("logo"):
         from api.image_routes import _proxy_image
-        return await _proxy_image(tunarr_ch["logo"])
+        return await _proxy_image(request, tunarr_ch["logo"])
 
     return Response(status_code=404)
 

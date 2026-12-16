@@ -1,3 +1,4 @@
+import hashlib
 import os
 import logging
 import httpx
@@ -39,20 +40,20 @@ async def endpoint_item_image(request: Request):
                           "webp": "image/webp", "gif": "image/gif"}.get(mt, "image/jpeg")
             return FileResponse(custom, media_type=media_type, headers={"Cache-Control": "public, max-age=3600"})
         if ch.get("logo"):
-            return await _proxy_image(ch["logo"])
+            return await _proxy_image(request, ch["logo"])
 
     if ch is None:
         prog = await _ltd.get_program_by_jellyfin_id(raw_item_id)
         if prog is not None:
             # Prefer the program's own icon; fall back to channel logo
             if prog.get("icon"):
-                return await _proxy_image(prog["icon"])
+                return await _proxy_image(request, prog["icon"])
             from core.jellyfin_mapper import encode_id
             ch = await _ltd.get_channel_by_jellyfin_id(
                 encode_id("ch", prog["channel_id"])
             )
             if ch is not None and ch.get("logo"):
-                return await _proxy_image(ch["logo"])
+                return await _proxy_image(request, ch["logo"])
 
     # Extract the index if it was passed in the URL path
     image_index = request.path_params.get("image_index")
@@ -69,7 +70,7 @@ async def endpoint_item_image(request: Request):
         
         if str(image_index) == "0":
             url = f"{stash_base}/scene/{raw_scene_id}/screenshot"
-            return await _proxy_image(url)
+            return await _proxy_image(request, url)
         else:
             query = """query($id: ID!) { findScene(id: $id) { scene_markers { id seconds } } }"""
             data = await call_graphql(query, {"id": raw_scene_id})
@@ -81,7 +82,7 @@ async def endpoint_item_image(request: Request):
             if 0 <= idx < len(markers):
                 marker_id = markers[idx]["id"]
                 url = f"{stash_base}/scene/{raw_scene_id}/scene_marker/{marker_id}/screenshot"
-                return await _proxy_image(url)
+                return await _proxy_image(request, url)
                 
             logger.warning(f"Chapter image {image_index} out of bounds for scene {raw_scene_id}")
             return Response(status_code=404)
@@ -99,7 +100,7 @@ async def endpoint_item_image(request: Request):
             raw_id = item_id.replace(prefix, "")
             stash_base = config.get_stash_base()
             stash_img_url = f"{stash_base}/{stash_route}/{raw_id}/{stash_suffix}"
-            return await _proxy_image(stash_img_url)
+            return await _proxy_image(request, stash_img_url)
 
     if any(item_id.startswith(p) for p in ["root-", "tag-", "filter-"]) or item_id == raw_item_id:
         logo_path = os.path.join(config.LOG_DIR, "logo.png") 
@@ -109,14 +110,60 @@ async def endpoint_item_image(request: Request):
     logger.debug(f"Unhandled image request: {item_id}")
     return Response(status_code=404)
 
-async def _proxy_image(url: str):
+# Revalidation headers a client may send, forwarded to the upstream when the
+# request carries no image tag (so Stash can answer 304 itself).
+_CONDITIONAL_HEADERS = ("if-none-match", "if-modified-since")
+_VALIDATOR_HEADERS = ("etag", "last-modified")
+
+
+def _image_tag(request: Request) -> str | None:
+    return next((v for k, v in request.query_params.items() if k.lower() == "tag" and v), None)
+
+
+def _tag_etag(request: Request, tag: str) -> str:
+    """Strong validator for a tagged image URL: the tag changes whenever the art
+    does (see generate_image_tag), so path + tag identifies the bytes."""
+    digest = hashlib.blake2b(f"{request.url.path.lower()}|{tag}".encode(), digest_size=12).hexdigest()
+    return f'"{digest}"'
+
+
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    if not if_none_match:
+        return False
+    bare = etag.removeprefix("W/")
+    return if_none_match.strip() == "*" or any(
+        t.strip().removeprefix("W/") == bare for t in if_none_match.split(","))
+
+
+async def _proxy_image(request: Request, url: str):
+    tag = _image_tag(request)
+    if tag:
+        # A tagged URL never changes content: long-lived, and revalidation is
+        # answered here without touching Stash.
+        etag = _tag_etag(request, tag)
+        cache_headers = {"Cache-Control": "public, max-age=31536000, immutable", "ETag": etag}
+        if _etag_matches(request.headers.get("if-none-match"), etag):
+            return Response(status_code=304, headers=cache_headers)
+        upstream_headers = {}
+    else:
+        # No tag: the bytes behind this URL can change (new cover), so keep the
+        # cache short and let Stash validate the client's copy.
+        cache_headers = {"Cache-Control": "public, max-age=3600"}
+        upstream_headers = {k: v for k, v in request.headers.items() if k.lower() in _CONDITIONAL_HEADERS}
     try:
-        req = image_client.build_request("GET", url)
+        req = image_client.build_request("GET", url, headers=upstream_headers)
         r = await image_client.send(req, stream=True)
+
+        if r.status_code == 304 and not tag:
+            await r.aclose()
+            passthrough = {k: v for k, v in r.headers.items() if k.lower() in _VALIDATOR_HEADERS}
+            return Response(status_code=304, headers={**cache_headers, **passthrough})
 
         if r.status_code == 200:
             content_type = r.headers.get("content-type", "image/jpeg")
-            headers = {"Cache-Control": "public, max-age=31536000"}
+            headers = dict(cache_headers)
+            if not tag:
+                headers.update({k: v for k, v in r.headers.items() if k.lower() in _VALIDATOR_HEADERS})
             # Only forward Content-Length when the upstream did NOT use content-encoding.
             # If Stash gzip-compressed the response, httpx decompresses it during streaming,
             # making the actual byte count larger than the compressed Content-Length — causing
@@ -182,7 +229,7 @@ async def endpoint_trickplay_image(request: Request):
                 
             # Stash may embed its key in returned paths; fetch with the header instead.
             stash_sprite_url = strip_apikey(stash_sprite_url)
-            return await _proxy_image(stash_sprite_url)
+            return await _proxy_image(request, stash_sprite_url)
 
         return Response(content=BLANK_JPEG, media_type="image/jpeg")
 
