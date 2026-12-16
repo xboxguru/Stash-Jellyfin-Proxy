@@ -70,6 +70,16 @@ def get_arrival_port(request):
     return request.url.port
 
 
+def _arrived_on_client_port(scope) -> bool:
+    """True when the connection came in on the Jellyfin client listener
+    (PROXY_PORT) and that listener is separate from the admin UI's."""
+    proxy_port = int(getattr(config, "PROXY_PORT", 8096))
+    if proxy_port == int(getattr(config, "UI_PORT", 8097)):
+        return False
+    server = scope.get("server")
+    return bool(server and len(server) > 1 and server[1] is not None and int(server[1]) == proxy_port)
+
+
 def get_client_ip(scope) -> str:
     """Extract client IP safely, accounting for reverse proxies."""
     client = scope.get("client")
@@ -214,6 +224,14 @@ class AuthenticationMiddleware:
             public_api_endpoints.add("/api/status")
         is_ui_api = path_lower.startswith("/api/")
 
+        # The admin API belongs to the UI listener only. Jellyfin clients never
+        # call /api/..., so on the client listener it simply doesn't exist —
+        # whatever REQUIRE_AUTH_FOR_CONFIG says. (Single-port setups, where
+        # UI_PORT == PROXY_PORT, keep serving it.)
+        if is_ui_api and _arrived_on_client_port(scope):
+            logger.debug(f"Admin API request on the client port from {client_ip} to {path_lower}: 404")
+            return await self._send_not_found(send)
+
         allowed_ui_ips = getattr(config, "UI_ALLOWED_IPS", [])
         if allowed_ui_ips and (is_ui_api or path_lower.startswith("/web/")):
             if not _ip_matches(client_ip, allowed_ui_ips):
@@ -284,6 +302,15 @@ class AuthenticationMiddleware:
         await send({
             "type": "http.response.start", 
             "status": 401, 
+            "headers": [[b"content-type", b"application/json"], [b"content-length", str(len(response_body)).encode()]]
+        })
+        await send({"type": "http.response.body", "body": response_body})
+
+    async def _send_not_found(self, send):
+        response_body = b'{"error": "Not Found"}'
+        await send({
+            "type": "http.response.start",
+            "status": 404,
             "headers": [[b"content-type", b"application/json"], [b"content-length", str(len(response_body)).encode()]]
         })
         await send({"type": "http.response.body", "body": response_body})
