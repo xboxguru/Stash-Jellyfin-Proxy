@@ -10,6 +10,7 @@ from starlette.requests import Request
 import config
 from core.redact import redact
 import state
+from api.middleware import query_param
 from api.ui_routes import _check_login_rate_limit, _record_login_failure
 
 logger = logging.getLogger(__name__)
@@ -365,8 +366,20 @@ async def endpoint_quickconnect_initiate(request: Request):
     
     return JSONResponse(response_data)
 
+def _approve_quick_connect_code(code) -> bool:
+    """Mark the pending Quick Connect session with this code as authorized."""
+    if not code:
+        return False
+    state.clean_expired_quick_connects()
+    for session in state.quick_connect_sessions.values():
+        if session["code"] == str(code):
+            session["authorized"] = True
+            return True
+    return False
+
+
 async def endpoint_quickconnect_connect(request: Request):
-    secret = request.query_params.get("secret")
+    secret = query_param(request, "secret")
     session = state.quick_connect_sessions.get(secret)
     
     if not session:
@@ -387,14 +400,29 @@ async def endpoint_quickconnect_connect(request: Request):
     return JSONResponse(response_data)
 
 async def endpoint_quickconnect_authorize(request: Request):
-    code = request.query_params.get("code")
-    for secret, session in state.quick_connect_sessions.items():
-        if session["code"] == code:
-            session["authorized"] = True
-            logger.info("QuickConnect Web UI approved a code.")
-            return JSONResponse({"Success": True})
-            
+    """Admin-page approval (``/api/quickconnect/authorize``).
+
+    Only answered on the admin (UI) port: on the client port the ``/api/`` prefix
+    is public whenever REQUIRE_AUTH_FOR_CONFIG is off, which would let a client
+    approve its own code and log in without a password.
+    """
+    from api.middleware import get_arrival_port
+    if get_arrival_port(request) != int(getattr(config, "UI_PORT", 8097)):
+        return JSONResponse({"Error": "Not found"}, status_code=404)
+    if _approve_quick_connect_code(query_param(request, "code")):
+        logger.info("QuickConnect Web UI approved a code.")
+        return JSONResponse({"Success": True})
     return JSONResponse({"Error": "Invalid code"}, status_code=400)
+
+
+async def endpoint_quickconnect_authorize_client(request: Request):
+    """Jellyfin ``POST /QuickConnect/Authorize?code=…`` from a signed-in client
+    (jellyfin-web Settings → Quick Connect).  The middleware has already checked
+    the caller's token; Jellyfin answers with a bare boolean."""
+    if _approve_quick_connect_code(query_param(request, "code")):
+        logger.info("QuickConnect: a signed-in client approved a code.")
+        return JSONResponse(True)
+    return JSONResponse({"Error": "Unknown quick connect code"}, status_code=404)
 
 async def endpoint_authenticate_by_quickconnect(request: Request):
     """Finalizes QuickConnect by swapping Secret for Token."""

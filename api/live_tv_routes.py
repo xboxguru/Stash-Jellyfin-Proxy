@@ -5,6 +5,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import config
+from api.middleware import query_param
 from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
@@ -322,7 +323,7 @@ async def endpoint_live_streams_open(request: Request):
         data = await request.json()
     except Exception:
         data = {}
-    open_token = (data.get("OpenToken") or request.query_params.get("OpenToken", "")).strip()
+    open_token = (data.get("OpenToken") or (query_param(request, "OpenToken") or "")).strip()
     logger.info(f"LiveTV: POST /LiveStreams/Open (unexpected) token={open_token!r}")
     return Response(status_code=204)
 
@@ -332,13 +333,13 @@ async def endpoint_live_streams_close(request: Request):
         data = await request.json()
     except Exception:
         data = {}
-    live_stream_id = data.get("LiveStreamId") or request.query_params.get("LiveStreamId", "")
+    live_stream_id = data.get("LiveStreamId") or (query_param(request, "LiveStreamId") or "")
     logger.info(f"LiveTV: POST /LiveStreams/Close id={live_stream_id!r}")
     return Response(status_code=204)
 
 
 async def endpoint_live_streams_ping(request: Request):
-    live_stream_id = request.query_params.get("LiveStreamId", "")
+    live_stream_id = (query_param(request, "LiveStreamId") or "")
     logger.debug(f"LiveTV: POST /LiveStreams/Ping id={live_stream_id!r}")
     return Response(status_code=204)
 
@@ -491,7 +492,7 @@ async def endpoint_channels(request: Request):
     all_channels = tunarr_channels + stash_channels
     logger.debug(f"LiveTV: returning {len(all_channels)} channels ({len(tunarr_channels)} Tunarr, {len(stash_channels)} Stash)")
 
-    add_current = request.query_params.get("addCurrentProgram", "").lower() == "true"
+    add_current = (query_param(request, "addCurrentProgram") or "").lower() == "true"
     tunarr_programs: list[dict] = []
     channels_by_tvg_id: dict = {ch["tvg_id"]: ch for ch in all_channels}
     if add_current and tunarr_channels:

@@ -72,6 +72,9 @@ def _build_app() -> AuthenticationMiddleware:
         Route("/branding/configuration", auth_routes.endpoint_branding_configuration, methods=["GET"]),
         Route("/quickconnect/initiate", auth_routes.endpoint_quickconnect_initiate, methods=["GET", "POST"]),
         Route("/quickconnect/connect", auth_routes.endpoint_quickconnect_connect, methods=["GET"]),
+        Route("/quickconnect/authorize", auth_routes.endpoint_quickconnect_authorize_client, methods=["POST"]),
+        Route("/api/quickconnect/authorize", auth_routes.endpoint_quickconnect_authorize, methods=["POST"]),
+        Route("/users/authenticatewithquickconnect", auth_routes.endpoint_authenticate_by_quickconnect, methods=["POST"]),
 
         # Library
         Route("/userviews", library_routes.endpoint_views, methods=["GET"]),

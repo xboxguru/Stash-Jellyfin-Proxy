@@ -13,7 +13,7 @@ PUBLIC_ENDPOINTS = {
     "/", "/system/info/public", "/system/info", "/public/system/info",
     "/web/index.html", "/health", "/users/authenticatebyname", "/system/ping",
     "/users/public", "/quickconnect/initiate", "/quickconnect/enabled",
-    "/quickconnect/connect", "/quickconnect/authorize", "/users/authenticatewithquickconnect", "/favicon.ico", "/branding/configuration", 
+    "/quickconnect/connect", "/users/authenticatewithquickconnect", "/favicon.ico", "/branding/configuration", 
     "/clientlog/document",
     "/api/auth/check",
     "/api/auth/login",
@@ -44,6 +44,16 @@ def _ip_matches(client_ip: str, entries: list) -> bool:
     except ValueError:
         pass
     return False
+
+def query_param(request, name, default=None):
+    """A query parameter, matched case-insensitively.
+
+    Jellyfin is ASP.NET, which binds query names in any case, and clients rely
+    on it (jellyfin-web 12.x sends ``Secret=``, others ``secret=``).
+    """
+    name = name.lower()
+    return next((v for k, v in request.query_params.items() if k.lower() == name), default)
+
 
 def get_arrival_port(request):
     """The port the connection actually arrived on: the listener (8096 proxy /
