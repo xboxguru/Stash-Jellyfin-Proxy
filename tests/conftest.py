@@ -180,6 +180,8 @@ def reset_state():
     state.active_streams = []
     state.login_attempts = {}
     state.quick_connect_sessions = {}
+    from core.vertical_selection import clear_candidate_cache
+    clear_candidate_cache()
     yield
 
 

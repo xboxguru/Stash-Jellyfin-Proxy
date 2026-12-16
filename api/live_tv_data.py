@@ -1175,7 +1175,7 @@ def _normalize_id(item_id: str) -> str:
     return item_id.replace("-", "")
 
 
-_STASH_PREFIXES = (b"scene-", b"root-", b"tag-", b"filter-",
+_STASH_PREFIXES = (b"scene-", b"vscene-", b"root-", b"tag-", b"filter-",
                    b"studio-", b"year-", b"person-", b"performer-")
 
 def _is_stash_item(item_id: str) -> bool:
@@ -1197,7 +1197,10 @@ async def get_channel_by_jellyfin_id(item_id: str) -> dict | None:
     ch = _channel_info_map.get(item_id) or _channel_info_map.get(normalized)
     if ch is not None:
         return ch
-    await _get_channels()
+    # Only refresh the Tunarr M3U when Tunarr is on: an unreachable
+    # TUNER_M3U_URL otherwise costs a connect timeout on every lookup miss.
+    if getattr(config, "ENABLE_TUNARR", False):
+        await _get_channels()
     if getattr(config, "ENABLE_STASH_CHANNELS", False):
         await _get_stash_channels()
     ch = _channel_info_map.get(item_id) or _channel_info_map.get(normalized)

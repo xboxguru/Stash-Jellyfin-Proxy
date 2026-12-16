@@ -10,6 +10,7 @@ api/vertical_engine.py (Phase 1 compositor) can call it without pulling in the
 playout stack.
 """
 import logging
+import time
 import random
 import datetime
 import config
@@ -197,12 +198,35 @@ def _pick_side(center: dict, candidates: list, excluded_ids: set, rng: random.Ra
     return chosen, category
 
 
+# The candidate pool is the whole vertical library (often 1000+ scenes, ~0.7 s
+# from Stash).  It was fetched on every play and every Vertical TV block; side
+# picks are random anyway, so a few minutes of staleness costs nothing.
+_CANDIDATE_TTL_SECONDS = 300.0
+_candidate_cache: dict = {"ts": 0.0, "data": None}
+
+
+def clear_candidate_cache() -> None:
+    _candidate_cache["ts"] = 0.0
+    _candidate_cache["data"] = None
+
+
 async def _fetch_vertical_candidates() -> list:
-    """All vertical-library scenes: Stash orientation filter + core.vertical aspect refinement."""
+    """All vertical-library scenes: Stash orientation filter + core.vertical aspect refinement.
+
+    Cached for _CANDIDATE_TTL_SECONDS; an empty result is not cached.
+    """
+    now = time.monotonic()
+    cached = _candidate_cache["data"]
+    if cached and now - _candidate_cache["ts"] < _CANDIDATE_TTL_SECONDS:
+        return cached
     result = await stash_client.fetch_scenes(
         {}, per_page=-1, scene_filter={"orientation": {"value": ["PORTRAIT"]}}
     )
-    return filter_vertical_scenes(result.get("scenes", []) if result else [])
+    scenes = filter_vertical_scenes(result.get("scenes", []) if result else [])
+    if scenes:
+        _candidate_cache["data"] = scenes
+        _candidate_cache["ts"] = now
+    return scenes
 
 
 async def select_side_clips(center_scene: dict) -> list:
