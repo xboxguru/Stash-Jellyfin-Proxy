@@ -10,7 +10,7 @@ from starlette.requests import Request
 import config
 import state
 from core import stash_client, jellyfin_mapper, similar
-from core.jellyfin_mapper import encode_id, decode_id, build_folder, generate_sort_name, generate_image_tag
+from core.jellyfin_mapper import encode_id, decode_id, build_folder, generate_sort_name, generate_image_tag, stash_image_version
 from core.query_builder import StashQueryBuilder
 from core.vertical import filter_vertical_scenes
 
@@ -345,7 +345,7 @@ async def _handle_library_browse(request: Request, query: JellyfinItemQuery):
         jelly_studios = [{
             "Name": s.get("name"), "Id": encode_id("studio", str(s.get("id"))),
             "Type": "BoxSet", "ServerId": server_id, "IsFolder": True,
-            "ImageTags": {"Primary": generate_image_tag("studio", str(s.get("id")), cache_version)},
+            "ImageTags": {"Primary": generate_image_tag("studio", str(s.get("id")), cache_version, stash_image_version(s.get("image_path")))},
             "HasPrimaryImage": bool(s.get("image_path"))
         } for s in page_studios]
         return JSONResponse({"Items": jelly_studios, "TotalRecordCount": total, "StartIndex": query.start_index})

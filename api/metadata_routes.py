@@ -5,7 +5,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.requests import Request
 import config
 from core import stash_client, jellyfin_mapper
-from core.jellyfin_mapper import encode_id, decode_id, build_folder, generate_image_tag
+from core.jellyfin_mapper import encode_id, decode_id, build_folder, generate_image_tag, stash_image_version
 from core.query_builder import StashQueryBuilder
 
 logger = logging.getLogger(__name__)
@@ -68,7 +68,7 @@ async def _handle_studio_details(decoded_id: str, server_id: str, cache_version:
     if not studio:
         return JSONResponse({"Name": "Studio", "SortName": "Studio", "Id": safe_id, "ServerId": server_id, "Type": "BoxSet", "IsFolder": True})
 
-    s_tag = generate_image_tag("studio", raw_id, cache_version)
+    s_tag = generate_image_tag("studio", raw_id, cache_version, stash_image_version(studio.get("image_path")))
     studio_name = studio.get("name", "Unknown Studio")
 
     overview_parts = []
@@ -158,7 +158,7 @@ async def _handle_performer_details(decoded_id: str, item_id: str, server_id: st
         return Response(status_code=404)
 
     cache_version = getattr(config, "CACHE_VERSION", 0)
-    p_tag = generate_image_tag("person", raw_id, cache_version)
+    p_tag = generate_image_tag("person", raw_id, cache_version, stash_image_version(perf.get("image_path")))
     perf_name = perf.get("name", "Unknown Person")
     premiere_date = f"{perf['birthdate']}T00:00:00.0000000Z" if perf.get("birthdate") else None
 
@@ -319,7 +319,7 @@ async def endpoint_studios(request: Request):
 
     jelly_studios = [{
         "Name": s.get("name"), "Id": encode_id("studio", str(s.get("id"))), "Type": "Studio", "MediaType": "Unknown", "ServerId": server_id, "IsFolder": False,
-        "ImageTags": {"Primary": generate_image_tag("studio", str(s.get("id")), cache_version)}, "HasPrimaryImage": bool(s.get("image_path")),
+        "ImageTags": {"Primary": generate_image_tag("studio", str(s.get("id")), cache_version, stash_image_version(s.get("image_path")))}, "HasPrimaryImage": bool(s.get("image_path")),
     } for s in studios]
     return JSONResponse({"Items": jelly_studios, "TotalRecordCount": len(jelly_studios), "StartIndex": 0})
 

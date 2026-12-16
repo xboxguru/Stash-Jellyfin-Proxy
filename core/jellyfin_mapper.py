@@ -11,9 +11,25 @@ from core.device_profile import client_can_direct_play, stash_transcode_resoluti
 logger = logging.getLogger(__name__)
 
 # --- REFACTORED HELPERS (DRY) ---
-def generate_image_tag(prefix: str, raw_id: str, cache_version: int) -> str:
-    """Responsibility: Centrally generate cache-busting image tags for all entities."""
-    return hashlib.md5(f"{prefix}-{raw_id}-v{cache_version}".encode()).hexdigest()
+def generate_image_tag(prefix: str, raw_id: str, cache_version: int, version=None) -> str:
+    """Cache-busting image tag for an entity.
+
+    Clients cache artwork by tag, so the tag must change when the art does.
+    ``version`` is what changes with it: a scene's ``updated_at``, or the
+    ``t=`` timestamp Stash puts on performer / studio / tag image URLs (see
+    ``stash_image_version``).  ``cache_version`` (the admin page's "bump cache")
+    still invalidates everything at once.
+    """
+    suffix = f"-{version}" if version else ""
+    return hashlib.md5(f"{prefix}-{raw_id}-v{cache_version}{suffix}".encode()).hexdigest()
+
+
+def stash_image_version(image_path) -> str | None:
+    """The ``t=`` cache-buster on a Stash image URL (its entity's updated_at)."""
+    if not image_path:
+        return None
+    match = re.search(r"[?&]t=([^&#]+)", str(image_path))
+    return match.group(1) if match else None
 
 def build_folder(name: str, folder_id: str, server_id: str, cache_version: int, is_collection: bool = False, collection_type: str = "movies", is_user_view: bool = False) -> dict:
     """Responsibility: Standardize the creation of Jellyfin virtual folders across all routes."""
@@ -305,7 +321,7 @@ def _build_people(performers: list, cache_version: int, fake_blurhash: str) -> l
                 "ImageBlurHashes": {}
             }
             if p.get("image_path"):
-                p_tag = generate_image_tag("person", p['id'], cache_version)
+                p_tag = generate_image_tag("person", p['id'], cache_version, stash_image_version(p.get("image_path")))
                 person["PrimaryImageTag"] = p_tag
                 person["ImageBlurHashes"] = {"Primary": {p_tag: fake_blurhash}}
             people_list.append(person)
@@ -343,7 +359,7 @@ def _build_studios(studio_obj: dict, cache_version: int, fake_blurhash: str) -> 
     studio_id = studio_obj.get("id")
     studio_item = {"Name": studio_obj.get("name"), "Id": encode_id("studio", str(studio_id)), "ImageBlurHashes": {}}
     if studio_obj.get("image_path"):
-        s_tag = generate_image_tag("studio", studio_id, cache_version)
+        s_tag = generate_image_tag("studio", studio_id, cache_version, stash_image_version(studio_obj.get("image_path")))
         studio_item.update({"PrimaryImageTag": s_tag, "ImageTags": {"Primary": s_tag}, "ImageBlurHashes": {"Primary": {s_tag: fake_blurhash}}})
     return [studio_item]
 
@@ -360,8 +376,10 @@ def format_jellyfin_item(scene: Dict[str, Any], parent_id: str = None, vertical:
     runtime_ticks = int((files[0].get("duration") or 0) * 10000000) if files else 0
     title = scene.get("title") or scene.get("code") or (os.path.splitext(os.path.basename(path))[0] if path else f"Scene {raw_id}")
     
-    primary_tag = generate_image_tag("scene", raw_id, cache_version)
-    backdrop_tag = generate_image_tag("backdrop", raw_id, cache_version)
+    # updated_at moves when the cover changes (Stash's own screenshot URL uses it as ?t=).
+    art_version = scene.get("updated_at")
+    primary_tag = generate_image_tag("scene", raw_id, cache_version, art_version)
+    backdrop_tag = generate_image_tag("backdrop", raw_id, cache_version, art_version)
 
     item = {
         "Name": title, 
