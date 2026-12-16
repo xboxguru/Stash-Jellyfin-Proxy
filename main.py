@@ -209,12 +209,18 @@ async def lifespan(app):
     # Probe the vertical compositor's encoder once at startup so the effective
     # H.264 encoder (or CPU fallback) is logged early and the result is warm-cached
     # for the first play. Skipped when the feature is off — no probe cost incurred.
-    if getattr(config, "ENABLE_VERTICAL_MULTI", False):
+    # Live TV shares this encoder selection, so probe for either feature.
+    if getattr(config, "ENABLE_VERTICAL_MULTI", False) or getattr(config, "ENABLE_STASH_CHANNELS", False):
         from core.hw_encoder import resolve_h264_encoder
-        resolve_h264_encoder(
-            getattr(config, "VERTICAL_HWACCEL", "auto"),
-            getattr(config, "FFMPEG_PATH", "ffmpeg"),
-        )
+        from api.live_tv_engine import live_tv_hwaccel_mode
+        ffmpeg_bin = getattr(config, "FFMPEG_PATH", "ffmpeg")
+        resolve_h264_encoder(getattr(config, "VERTICAL_HWACCEL", "auto"), ffmpeg_bin)
+        resolve_h264_encoder(live_tv_hwaccel_mode(), ffmpeg_bin)  # cache hit unless overridden
+    if getattr(config, "ENABLE_STASH_CHANNELS", False):
+        # Cache the -readrate_initial_burst probe so the first channel start
+        # doesn't run it on the event loop.
+        from core.ffmpeg_caps import supports_readrate_burst
+        supports_readrate_burst(getattr(config, "FFMPEG_PATH", "ffmpeg"))
     yield
     await _live_tv_data.stop_maintenance_task()
     # Kill any FFmpeg pipelines before the process exits — a UI-triggered restart

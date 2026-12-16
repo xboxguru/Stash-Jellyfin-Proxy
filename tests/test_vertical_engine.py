@@ -60,34 +60,40 @@ async def _quiesce(mgr) -> None:
 # ── synthetic VOD playlist ──────────────────────────────────────────────────────
 
 class TestSyntheticPlaylist:
+    S = SEG_DURATION
+
     def test_segment_count_and_durations(self):
-        # 10 s → 3 segments: 4.000, 4.000, 2.000 (final = true remainder).
-        body = _build_vod_playlist("123-abcd1234", "http://p", 10.0)
+        # 2.5 segments of media → 3 segments: full, full, half (final = true remainder).
+        body = _build_vod_playlist("123-abcd1234", "http://p", 2.5 * self.S)
         lines = body.splitlines()
         extinf = [l for l in lines if l.startswith("#EXTINF")]
-        assert extinf == ["#EXTINF:4.000,", "#EXTINF:4.000,", "#EXTINF:2.000,"]
+        assert extinf == [f"#EXTINF:{self.S:.3f},", f"#EXTINF:{self.S:.3f},", f"#EXTINF:{self.S / 2:.3f},"]
         segs = [l for l in lines if l.startswith("http")]
         assert segs[0].endswith("/vertical/123-abcd1234/seg/seg00000.ts")
         assert segs[-1].endswith("/seg/seg00002.ts")
         assert "#EXT-X-PLAYLIST-TYPE:VOD" in lines
-        assert "#EXT-X-TARGETDURATION:4" in lines
+        assert f"#EXT-X-TARGETDURATION:{int(self.S)}" in lines
         assert lines[-1] == "#EXT-X-ENDLIST"
 
     def test_exact_multiple_has_full_final_segment(self):
-        body = _build_vod_playlist("1-a", "http://p", 8.0)
+        body = _build_vod_playlist("1-a", "http://p", 2 * self.S)
         extinf = [l for l in body.splitlines() if l.startswith("#EXTINF")]
-        assert extinf == ["#EXTINF:4.000,", "#EXTINF:4.000,"]
+        assert extinf == [f"#EXTINF:{self.S:.3f},", f"#EXTINF:{self.S:.3f},"]
 
     def test_short_clip_single_segment(self):
-        body = _build_vod_playlist("1-a", "http://p", 2.5)
+        body = _build_vod_playlist("1-a", "http://p", 0.6 * self.S)
         extinf = [l for l in body.splitlines() if l.startswith("#EXTINF")]
-        assert extinf == ["#EXTINF:2.500,"]
+        assert extinf == [f"#EXTINF:{0.6 * self.S:.3f},"]
 
     def test_total_segments_for(self):
-        assert total_segments_for(10.0) == 3
-        assert total_segments_for(8.0) == 2
+        assert total_segments_for(2.5 * self.S) == 3
+        assert total_segments_for(2 * self.S) == 2
         assert total_segments_for(0) is None
         assert total_segments_for(None) is None
+
+    def test_segment_grid_is_whole_seconds(self):
+        # -hls_time / force_key_frames take the integer form.
+        assert SEG_DURATION == int(SEG_DURATION) and SEG_DURATION >= 1
 
 
 # ── segment range tracker ───────────────────────────────────────────────────────
@@ -102,7 +108,7 @@ class TestRangeTracker:
         assert mgr._first_gap("s") == 3
 
     def test_first_gap_none_when_full(self, tmp_path):
-        mgr, _ = _session(tmp_path, range(10))  # 40 s / 4 = 10 segments
+        mgr, _ = _session(tmp_path, range(total_segments_for(40.0)))  # every segment of a 40 s center
         assert mgr._first_gap("s") is None
 
     def test_first_gap_at_zero(self, tmp_path):
@@ -138,7 +144,8 @@ class TestRangeTracker:
 
     def test_phase(self):
         assert _VerticalSessionManager._phase(0, 10.0) == 0.0
-        assert _VerticalSessionManager._phase(3, 10.0) == 2.0   # t=12 → 12 mod 10
+        t = 7 * SEG_DURATION
+        assert _VerticalSessionManager._phase(7, 10.0) == t % 10.0   # side phase = t mod side length
         assert _VerticalSessionManager._phase(5, 0) == 0.0      # unknown side duration
 
 

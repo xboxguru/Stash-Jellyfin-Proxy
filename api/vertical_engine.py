@@ -54,6 +54,7 @@ from datetime import datetime, timezone
 import config
 from core import stash_client
 from core.hw_encoder import EncoderConfig, resolve_h264_encoder
+from core.ffmpeg_caps import FAST_PROBE_ARGS
 from core.redact import ffmpeg_stash_input, open_redacting_log
 from core.vertical import redact_apikey, vdebug
 from core.vertical_selection import select_side_clips
@@ -67,20 +68,21 @@ from api.live_tv_engine import (
 
 logger = logging.getLogger(__name__)
 
-# One segment = 4 s.  This MUST stay in lockstep with the master's
-# `force_key_frames expr:gte(t,n_forced*4)` and `-hls_time 4`, and with the
-# synthetic playlist's EXTINF cadence — segment index N ⇔ center time N*4.
-SEG_DURATION = 4.0
+# One segment = 2 s (was 4 s: halving it halves the media the readiness gate
+# waits for).  The master's `force_key_frames` / `-hls_time` and the synthetic
+# playlist's EXTINF cadence are all derived from this — segment index N ⇔
+# center time N*SEG_DURATION.  Must be a whole number of seconds.
+SEG_DURATION = 2.0
 
 # A forward segment request within this many segments of the live encode head is
 # treated as normal read-ahead and WAITED for (the run advances to the end on its
 # own, so it will produce it); only a request farther ahead than this is treated
 # as a real forward seek and relaunches the encode at that point.  This MUST exceed
-# any client's read-ahead buffer — ExoPlayer/hls.js buffer ~30–60 s (≈8–15
-# segments) ahead, and treating that read-ahead as a seek causes a relaunch storm
-# (each buffered-ahead segment kills and restarts the healthy encode).  24 segments
-# = 96 s of look-ahead, comfortably above typical client buffers.
-_FORWARD_WAIT_SEGMENTS = 24
+# any client's read-ahead buffer — ExoPlayer/hls.js buffer ~30–60 s ahead, and
+# treating that read-ahead as a seek causes a relaunch storm (each buffered-ahead
+# segment kills and restarts the healthy encode).  96 s of look-ahead, expressed
+# in segments, is comfortably above typical client buffers.
+_FORWARD_WAIT_SEGMENTS = int(96 // SEG_DURATION)
 # How long a segment fetch waits for the encoder to produce the segment before
 # giving up (the client simply retries).
 _SEG_WAIT_TIMEOUT = 15.0
@@ -162,11 +164,11 @@ def build_composite_cmd(ffmpeg_bin: str, left_id: str, center_id: str,
 
     return common_pre + [
         # input 0 — left side (loops), phased to the timeline
-        *pace, "-stream_loop", "-1", *_in_seek(left_seek), *ffmpeg_stash_input(left_url),
+        *pace, *FAST_PROBE_ARGS, "-stream_loop", "-1", *_in_seek(left_seek), *ffmpeg_stash_input(left_url),
         # input 1 — center (the clock); seek applies here only
-        *pace, *_in_seek(seek), *ffmpeg_stash_input(center_url),
+        *pace, *FAST_PROBE_ARGS, *_in_seek(seek), *ffmpeg_stash_input(center_url),
         # input 2 — right side (loops), phased to the timeline
-        *pace, "-stream_loop", "-1", *_in_seek(right_seek), *ffmpeg_stash_input(right_url),
+        *pace, *FAST_PROBE_ARGS, "-stream_loop", "-1", *_in_seek(right_seek), *ffmpeg_stash_input(right_url),
         # Each lane: scale to COVER the 608×1080 cell (force_original_aspect_ratio=
         # increase), then centre-crop to exactly 608×1080.  A plain `scale=-2:1080`
         # leaves the width driven by aspect, so a source narrower than 608/1080
@@ -213,7 +215,7 @@ def build_audio_cmd(ffmpeg_bin: str, center_id: str, seek: float, sub_out_a: str
     if duration and duration > 0:
         af_chain += ",apad"  # pad silence to the run length (paired with -t below)
     return common_pre + [
-        *list(pace_args), *_in_seek(seek), *ffmpeg_stash_input(center_url),
+        *list(pace_args), *FAST_PROBE_ARGS, *_in_seek(seek), *ffmpeg_stash_input(center_url),
         "-map", "0:a:0?", "-vn", "-sn",
         "-af", af_chain,
         "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
@@ -223,7 +225,7 @@ def build_audio_cmd(ffmpeg_bin: str, center_id: str, seek: float, sub_out_a: str
 
 
 def total_segments_for(duration: float) -> int | None:
-    """Number of 4 s segments covering `duration` (final segment shorter)."""
+    """Number of SEG_DURATION segments covering `duration` (final segment shorter)."""
     if not duration or duration <= 0:
         return None
     return max(1, math.ceil(duration / SEG_DURATION))
@@ -568,7 +570,7 @@ class _VerticalSessionManager:
                 stall_deadline = time.time() + timeout  # progress → keep waiting
             elif time.time() > stall_deadline:
                 return False  # head stalled short of `index` — caller relaunches
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(0.1)
 
     # ── encoder / pacing helpers ───────────────────────────────────────────────
 
@@ -716,7 +718,7 @@ class _VerticalSessionManager:
         # Master: raw video + raw audio pipes → single H.264/AAC HLS ladder.  Same
         # two-input, probe-suppressed design as Live TV.  `-start_number` names the
         # first segment seg{start_index}, and force_key_frames pins keyframes to
-        # the 4 s segment grid, so segment N always covers center time [N*4,N*4+4).
+        # the segment grid, so segment N always covers center time [N*SEG_DURATION, (N+1)*SEG_DURATION).
         # The muxer keeps all .ts files on disk (no delete flag); we ignore its own
         # playlist entirely.  `temp_file` is essential: the synthetic VOD playlist
         # lists every segment up front, so a client can request seg{N} the instant
@@ -739,9 +741,9 @@ class _VerticalSessionManager:
             "-map", "0:v:0", "-map", "1:a:0",
             *(["-vf", enc.vfilter] if enc.vfilter else []),
             *enc.output_args,
-            "-force_key_frames", "expr:gte(t,n_forced*4)",
+            "-force_key_frames", f"expr:gte(t,n_forced*{int(SEG_DURATION)})",
             "-c:a", "aac", "-b:a", "192k",
-            "-hls_time", "4",
+            "-hls_time", str(int(SEG_DURATION)),
             "-hls_flags", "independent_segments+temp_file",
             "-hls_list_size", "0",
             "-start_number", str(start_index),
@@ -1021,7 +1023,7 @@ class _VerticalSessionManager:
                     f"{_READY_STALL_SECS:.0f}s ({have}/{min_segments} from seg {start_index})"
                 )
                 return False
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.1)
 
     async def _drain_sub_stderr(self, sub: asyncio.subprocess.Process, sid: str, label: str) -> None:
         buf = self._stderr.get(sid)

@@ -282,16 +282,19 @@ silent center doesn't fail), bounded by the same `-t`.
 `[pace]` is the per-input pacing token. The **VOD compositor runs full-speed** (no `-re`,
 optionally `-readrate VERTICAL_READRATE`) — the client reads static files off disk and the
 encoder outruns it, so there is no client-paced backpressure to preserve (see § Full-length
-seek + segment cache). The **Vertical TV channel keeps `-re`** (realtime pacing) because a
-channel is genuinely live. The side `-ss` offsets (`Ls`/`Rs`) phase the looping sides to the
+seek + segment cache). The **Vertical TV channel keeps real-time pacing** because a
+channel is genuinely live; its first round of a session reads with
+`-readrate 1 -readrate_initial_burst 8` (FFmpeg 6.1+, else `-re`) so the channel's first
+segments exist within a second or two, then settles to 1x. The side `-ss` offsets (`Ls`/`Rs`) phase the looping sides to the
 timeline on a relaunch (§ Full-length seek).
 
 `build_composite_cmd()` and `build_audio_cmd()` (module-level functions in
 `api/vertical_engine.py`) are the single source of truth for this filtergraph — both the
 VOD `_VerticalSessionManager` and the Vertical TV channel feeder call them, so there is
-exactly one place that knows the lane geometry. `pace_args` defaults to `("-re",)`, so the
-Vertical TV channel's call (which omits it) is byte-identical to before; the VOD path passes
-the readrate-derived tokens instead.
+exactly one place that knows the lane geometry. `pace_args` defaults to `("-re",)`; the
+Vertical TV channel passes `core.ffmpeg_caps.realtime_pace_args(...)` (burst on its first
+round), and the VOD path passes the readrate-derived tokens. Every Stash input also gets
+`FAST_PROBE_ARGS` (`-probesize 2000000 -analyzeduration 2000000`) to cut open time.
 
 ("Shape B" — three separate lane pipes with the master doing the `hstack`, which would
 enable live side swap-in — was considered and rejected as unnecessary complexity since
@@ -310,13 +313,14 @@ because of five interlocking pieces:
 **1. Synthetic VOD playlist (proxy-owned).** `/vertical/{session}/master.m3u8` does *not*
 relay FFmpeg's playlist. The proxy synthesizes a complete `#EXT-X-PLAYLIST-TYPE:VOD`
 playlist (`_build_vod_playlist` in `api/vertical_routes.py`) covering the *entire* center
-duration with uniform 4 s segments (the final segment declares its true, shorter length),
+duration with uniform `SEG_DURATION` (2 s) segments (the final segment declares its true, shorter length),
 ended by `EXT-X-ENDLIST`. ExoPlayer derives its seekable range from the playlist, not the
 advertised `RunTimeTicks`, so the full timeline is seekable from the first fetch. The
 segment↔time contract is exact: the master forces keyframes with
-`force_key_frames expr:gte(t,n_forced*4)` and cuts at `-hls_time 4`, so segment *N* always
-covers center time `[N*4, N*4+4)`. `SEG_DURATION`, `hls_time`, and that expression must stay
-in lockstep. The master runs `-hls_flags independent_segments+temp_file`: **`temp_file`** is
+`force_key_frames expr:gte(t,n_forced*2)` and cuts at `-hls_time 2`, so segment *N* always
+covers center time `[N*2, N*2+2)`. Both are derived from `SEG_DURATION` in
+`api/vertical_engine.py` (2 s since 2026-12; was 4 s — halving it halved the media the
+readiness gate waits for). The master runs `-hls_flags independent_segments+temp_file`: **`temp_file`** is
 essential — because the playlist advertises every segment up front, a client can request
 seg *N* the instant it seeks there, and without `temp_file` the muxer's `seg{N}.ts` exists
 (and would be served) while still being written or left partial by a teardown; `temp_file`

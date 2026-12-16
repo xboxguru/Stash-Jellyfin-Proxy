@@ -148,14 +148,14 @@ def _center_duration(scene: dict) -> float:
 
 def _build_vod_playlist(session_id: str, base: str, duration: float) -> str:
     """Synthesize a complete `#EXT-X-PLAYLIST-TYPE:VOD` playlist covering the
-    *entire* center duration with uniform 4 s segments (the final segment declares
+    *entire* center duration with uniform SEG_DURATION segments (the final segment declares
     its true, shorter length).  The whole timeline is seekable immediately —
     ExoPlayer derives its seekable range from the playlist, not RunTimeTicks — and
     the compositor produces each referenced segment on demand via ensure_segment.
 
-    Segment names (`seg%05d.ts`) and the 4 s cadence match the master's
-    `-hls_segment_filename` / `-start_number` / `-hls_time 4`, so segment N maps
-    exactly to center time [N*4, N*4+4).
+    Segment names (`seg%05d.ts`) and the SEG_DURATION cadence match the master's
+    `-hls_segment_filename` / `-start_number` / `-hls_time`, so segment N maps
+    exactly to center time [N*SEG_DURATION, (N+1)*SEG_DURATION).
     """
     total = total_segments_for(duration) or 1
     seg = SEG_DURATION
@@ -266,7 +266,7 @@ async def endpoint_vertical_manifest(request: Request) -> Response:
     """Serve the synthetic VOD playlist for a composite session.
 
     The playlist is proxy-owned and covers the whole center duration with uniform
-    4 s segments, so the entire timeline is seekable from the first fetch — the
+    SEG_DURATION segments, so the entire timeline is seekable from the first fetch — the
     compositor produces each referenced segment on demand.  The session is warmed
     (launched at 0 if cold) but a bare poll never disturbs it; a `StartTimeTicks`
     still triggers a relaunch at that position, now via `ensure_segment`.

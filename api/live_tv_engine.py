@@ -15,6 +15,7 @@ except ImportError:
 import config
 from api.live_tv_data import _next_scheduled_segment_after, _upcoming_scheduled_segments
 from core.hw_encoder import resolve_h264_encoder
+from core.ffmpeg_caps import FAST_PROBE_ARGS, realtime_pace_args
 from core.redact import ffmpeg_stash_input, open_redacting_log, redact
 from core.vertical import redact_apikey, vdebug
 
@@ -30,6 +31,27 @@ _HAS_MKFIFO = hasattr(os, "mkfifo")
 # buffer lets a whole frame flow per iteration.  Only the TCP (Windows) backend
 # uses this; the FIFO backend forwards in-kernel.
 _RELAY_BUFSIZE = 4 * 1024 * 1024
+
+# HLS segment length for Live TV channels.  2 s (was 4 s) halves the media the
+# master must encode before the first segment exists; keyframes are forced on
+# the same grid.  LIVE_TV_HLS_LIST_SIZE still counts segments.
+LIVE_SEG_SECONDS = 2
+# Segments in the playlist before a channel start returns.  Three keeps
+# ExoPlayer's default live offset (3 target durations) inside the window.
+_MIN_READY_SEGMENTS = 3
+# The first source of a channel session reads this many seconds as fast as it
+# can (-readrate_initial_burst), then settles to real time.  The channel then
+# runs this far ahead of the wall clock, which is harmless; later scenes are
+# paced at 1x so the lead does not grow.  Without the burst, -re meant the
+# ready gate could not pass before MIN_READY x segment seconds of wall time.
+LIVE_STARTUP_BURST_SECONDS = 8.0
+
+
+def live_tv_hwaccel_mode() -> str:
+    """Encoder mode for Live TV: LIVE_TV_HWACCEL if set, else the shared
+    VERTICAL_HWACCEL selection (already probed at startup)."""
+    mode = getattr(config, "LIVE_TV_HWACCEL", None) or getattr(config, "VERTICAL_HWACCEL", "none")
+    return str(mode).lower()
 
 
 async def _iter_stderr_lines(stream: asyncio.StreamReader):
@@ -250,8 +272,7 @@ class _FFmpegChannelManager:
         # Resolve hardware encoder (with probe if needed). Blocks, so run off the event loop.
         loop = asyncio.get_running_loop()
         enc = await loop.run_in_executor(None, resolve_h264_encoder,
-                                          str(getattr(config, "LIVE_TV_HWACCEL", "none")).lower(),
-                                          ffmpeg_bin)
+                                          live_tv_hwaccel_mode(), ffmpeg_bin)
 
         master_cmd = [
             ffmpeg_bin, "-y", "-hide_banner",
@@ -288,10 +309,10 @@ class _FFmpegChannelManager:
             *(["-vf", enc.vfilter] if enc.vfilter else []),  # GPU upload filter if needed
             # Encode once and forever — uniform input means no reconfigures
             *enc.output_args,  # codec + rate control (hardware or CPU fallback)
-            "-force_key_frames", "expr:gte(t,n_forced*4)",
+            "-force_key_frames", f"expr:gte(t,n_forced*{LIVE_SEG_SECONDS})",
             "-c:a", "aac", "-b:a", "192k",
             # HLS
-            "-hls_time", "4",
+            "-hls_time", str(LIVE_SEG_SECONDS),
             # Small live window so the client only sees ~24 s of look-ahead
             # and cannot fast-forward past the live edge.  Segments are NOT
             # auto-deleted by FFmpeg; our _cleanup_loop() handles eviction
@@ -301,7 +322,7 @@ class _FFmpegChannelManager:
             "append_list+omit_endlist+program_date_time+independent_segments",
             # Non-zero starting media-sequence keeps ExoPlayer's live-edge
             # calc above zero (see prior commit for context).
-            "-start_number", str(max(1, int(seek) // 4)),
+            "-start_number", str(max(1, int(seek) // LIVE_SEG_SECONDS)),
             "-hls_segment_filename", seg_tmpl,
             manifest,
         ]
@@ -382,12 +403,11 @@ class _FFmpegChannelManager:
         cleaner = asyncio.create_task(self._cleanup_loop(cid))
         self._cleaners[cid] = cleaner
 
-        # Readiness gate — wait for ≥3 segments in the manifest before
-        # returning success.  Same logic as before; the master's pipeline
-        # still needs the feeder to actually be writing for segments to
-        # appear, but that happens immediately after the feeder task starts.
-        _MIN_READY_SEGMENTS = 3
-        for _ in range(60):
+        # Readiness gate — wait for _MIN_READY_SEGMENTS segments in the manifest
+        # before returning success.  The first source bursts (see
+        # LIVE_STARTUP_BURST_SECONDS), so this is normally ~1-3 s.  Poll every
+        # 0.1 s for up to 30 s.
+        for _ in range(300):
             if proc.returncode is not None:
                 logger.error(
                     f"LiveTV FFmpeg: exited prematurely (rc={proc.returncode})"
@@ -412,7 +432,7 @@ class _FFmpegChannelManager:
                         f"({seg_count} segments)"
                     )
                     return True
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.1)
 
         logger.error("LiveTV FFmpeg: timed out waiting for segments")
         return False
@@ -492,6 +512,7 @@ class _FFmpegChannelManager:
                 ok = await self._feed_one_scene(
                     cid, scene_id, backend,
                     stash_base, ffmpeg_bin, scene_seek, scene_dur,
+                    burst=scenes_played == 0,
                 )
                 logger.info(
                     f"LiveTV feeder: channel {cid!r} scene id={scene_id} "
@@ -615,7 +636,9 @@ class _FFmpegChannelManager:
                     f"seek={block_seek:.1f}s dur={block_dur:.1f}s"
                 )
 
-                ok = await self._feed_one_vertical_round(cid, center_id, sides, backend, center_duration=block_dur)
+                ok = await self._feed_one_vertical_round(cid, center_id, sides, backend,
+                                                         center_duration=block_dur,
+                                                         burst=blocks_played == 0)
                 logger.info(
                     f"LiveTV triptych feeder: channel {cid!r} block center={center_id} "
                     f"finished ok={ok} elapsed={time.time()-t0:.1f}s"
@@ -632,7 +655,8 @@ class _FFmpegChannelManager:
             logger.error(f"LiveTV triptych feeder: crashed for {cid!r}", exc_info=True)
 
     async def _feed_one_vertical_round(self, cid: str, center_id: str, sides: list,
-                                        backend: "_PipeBackend", center_duration: float = 0.0) -> bool:
+                                        backend: "_PipeBackend", center_duration: float = 0.0,
+                                        burst: bool = False) -> bool:
         """Spawn ONE composite round: a 3-input hstack video sub (2 looping sides
         + center) and a center-only audio sub — the same pair
         `api.vertical_engine._VerticalSessionManager` spawns per VOD play, reused
@@ -646,6 +670,8 @@ class _FFmpegChannelManager:
         ffmpeg_bin = getattr(config, "FFMPEG_PATH", "ffmpeg")
         sub_out_v, sub_out_a = backend.sub_outputs()
         left_id, right_id = sides[0], sides[1]
+        # Real-time pacing; the session's first round bursts its opening seconds.
+        pace = realtime_pace_args(ffmpeg_bin, LIVE_STARTUP_BURST_SECONDS if burst else 0)
         fh = self._stderr_fh.get(cid)
 
         def _log_cmd(label: str, cmd: list) -> None:
@@ -660,6 +686,7 @@ class _FFmpegChannelManager:
                     pass
 
         composite_cmd = build_composite_cmd(ffmpeg_bin, left_id, center_id, right_id, 0.0, sub_out_v,
+                                            pace_args=pace,
                                             duration=center_duration if center_duration > 0 else None)
         _log_cmd("composite", composite_cmd)
         try:
@@ -689,7 +716,7 @@ class _FFmpegChannelManager:
             return False
         vdebug(logger, f"Vertical TV: channel {cid!r} master attached to audio endpoint")
 
-        audio_cmd = build_audio_cmd(ffmpeg_bin, center_id, 0.0, sub_out_a,
+        audio_cmd = build_audio_cmd(ffmpeg_bin, center_id, 0.0, sub_out_a, pace_args=pace,
                                     duration=center_duration if center_duration > 0 else None)
         _log_cmd("audio", audio_cmd)
         try:
@@ -756,7 +783,7 @@ class _FFmpegChannelManager:
                                backend: "_PipeBackend",
                                stash_base: str,
                                ffmpeg_bin: str, scene_seek: float,
-                               scene_dur: float = 0.0) -> bool:
+                               scene_dur: float = 0.0, burst: bool = False) -> bool:
         """Spawn TWO sub-FFmpegs per scene — one for raw video, one for raw
         audio — each writing to its own endpoint on the backend.
 
@@ -792,12 +819,13 @@ class _FFmpegChannelManager:
             # Read the Stash source at its native playback speed (1×).  This
             # makes segment generation hardware-independent and prevents the
             # client from fast-forwarding: the master can only produce HLS
-            # segments as fast as the sub delivers frames.
-            "-re",
+            # segments as fast as the sub delivers frames.  The session's first
+            # scene bursts its opening seconds so the channel starts fast.
+            *realtime_pace_args(ffmpeg_bin, LIVE_STARTUP_BURST_SECONDS if burst else 0),
         ]
-        seek_args: list[str] = []
+        seek_args: list[str] = [*FAST_PROBE_ARGS]
         if scene_seek > 0.1:
-            seek_args = ["-ss", f"{scene_seek:.3f}"]
+            seek_args += ["-ss", f"{scene_seek:.3f}"]
 
         video_cmd = common_pre + seek_args + [
             *stash_input,
