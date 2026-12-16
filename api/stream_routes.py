@@ -9,6 +9,7 @@ import config
 from core import stash_client, jellyfin_mapper
 from core.jellyfin_mapper import decode_id, is_vertical_id
 from core.redact import stash_http_client, strip_apikey
+from api.middleware import query_param
 
 logger = logging.getLogger(__name__)
 
@@ -108,7 +109,7 @@ async def endpoint_playback_info(request: Request):
     playback = {
         "device_profile": _dp if isinstance(_dp, dict) else {},
         "max_bitrate": _first_int(
-            _query_ci(request, "maxstreamingbitrate"),
+            query_param(request, "maxstreamingbitrate"),
             _body.get("MaxStreamingBitrate") if isinstance(_body, dict) else None,
             (_dp or {}).get("MaxStreamingBitrate") if isinstance(_dp, dict) else None,
         ),
@@ -130,12 +131,6 @@ async def endpoint_playback_info(request: Request):
 _PROBE_WAIT_SECONDS = 5.0
 
 
-def _query_ci(request: Request, name: str):
-    """A query parameter, ignoring the client's casing."""
-    from api.middleware import query_param
-    return query_param(request, name)
-
-
 def _first_int(*values):
     for v in values:
         try:
@@ -149,7 +144,7 @@ def _first_int(*values):
 def _stash_resolution_param(request: Request) -> str | None:
     """The StashResolution our TranscodingUrl carries (validated), or None."""
     from core.device_profile import VALID_STASH_RESOLUTIONS
-    value = (_query_ci(request, "stashresolution") or _query_ci(request, "resolution") or "").upper()
+    value = (query_param(request, "stashresolution") or query_param(request, "resolution") or "").upper()
     return value if value in VALID_STASH_RESOLUTIONS and value != "ORIGINAL" else None
 
 
@@ -349,7 +344,7 @@ async def endpoint_stream(request: Request):
 
     # static=true: the client is direct-playing the original file (PlaybackInfo
     # granted it from the client's DeviceProfile) — never bounce it to HLS.
-    is_static = str(_query_ci(request, "static") or "").lower() == "true"
+    is_static = str(query_param(request, "static") or "").lower() == "true"
     if needs_transcode and not is_static:
         # Incompatible file requested without an .m3u8 extension — redirect the strict client
         # to the explicit master.m3u8 so it fetches HLS instead of raw (broken) passthrough.
@@ -359,7 +354,7 @@ async def endpoint_stream(request: Request):
             new_url += f"?{request.url.query}"
         return RedirectResponse(url=new_url, status_code=302)
 
-    start_ticks = next((v for k, v in request.query_params.items() if k.lower() == "starttimeticks"), None)
+    start_ticks = query_param(request, "StartTimeTicks")
     if start_ticks:
         try:
             start_sec = float(start_ticks) / 10000000.0

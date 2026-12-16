@@ -55,6 +55,17 @@ def query_param(request, name, default=None):
     return next((v for k, v in request.query_params.items() if k.lower() == name), default)
 
 
+def query_values(request, name, default=None):
+    """Every value of a query parameter (case-insensitive), joined with commas.
+
+    Repeated parameters (``?Fields=a&Fields=b``) are all kept; ``query_param``
+    keeps only one.
+    """
+    name = name.lower()
+    values = [v for k, v in request.query_params.multi_items() if k.lower() == name]
+    return ",".join(values) if values else default
+
+
 def get_arrival_port(request):
     """The port the connection actually arrived on: the listener (8096 proxy /
     8097 UI), not the Host header.

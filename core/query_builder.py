@@ -5,6 +5,7 @@ from starlette.requests import Request
 import config
 from core import stash_client
 from core.jellyfin_mapper import decode_id
+from api.middleware import query_values
 
 _RESOLUTION_LABEL_TO_ENUM = {
     "144p": "VERY_LOW",
@@ -110,8 +111,7 @@ class StashQueryBuilder:
         self.limit = self.q.get("limit", getattr(config, "DEFAULT_PAGE_SIZE", 50))
 
     def _get_query_param(self, param_name: str, default=""):
-        values = [value for key, value in self.request.query_params.multi_items() if key.lower() == param_name.lower()]
-        return ",".join(values) if values else default
+        return query_values(self.request, param_name, default)
 
     def _transform_saved_filter(self, object_filter):
         return transform_saved_filter(object_filter)

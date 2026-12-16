@@ -657,7 +657,7 @@ async def endpoint_programs(request: Request):
 
     def _qp(key: str, default: str = "") -> str:
         """Check query params first, then POST body (case-insensitive)."""
-        val = next((v for k, v in request.query_params.items() if k.lower() == key.lower()), None)
+        val = query_param(request, key)
         if val is not None:
             return val
         return str(body.get(key, body.get(key.lower(), default)))

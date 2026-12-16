@@ -7,12 +7,9 @@ import config
 from core import stash_client, jellyfin_mapper
 from core.jellyfin_mapper import encode_id, decode_id, build_folder, generate_image_tag, stash_image_version
 from core.query_builder import StashQueryBuilder
+from api.middleware import query_param
 
 logger = logging.getLogger(__name__)
-
-
-def _qp(request: Request, key: str, default: str = "") -> str:
-    return next((v for k, v in request.query_params.items() if k.lower() == key.lower()), default)
 
 
 # ---------------------------------------------------------------------------
@@ -250,16 +247,16 @@ async def endpoint_tags(request: Request):
     item_type = "Genre" if "genre" in request.url.path.lower() else "Tag"
     server_id = getattr(config, "SERVER_ID", "stash-proxy")
 
-    search_term = _qp(request, "SearchTerm").lower()
-    name_starts_with = _qp(request, "NameStartsWith").lower()
-    name_less_than = _qp(request, "NameLessThan").lower()
-    name_starts_with_or_greater = _qp(request, "NameStartsWithOrGreater").lower()
+    search_term = query_param(request, "SearchTerm", "").lower()
+    name_starts_with = query_param(request, "NameStartsWith", "").lower()
+    name_less_than = query_param(request, "NameLessThan", "").lower()
+    name_starts_with_or_greater = query_param(request, "NameStartsWithOrGreater", "").lower()
     try:
-        start_index = int(_qp(request, "StartIndex", "0"))
+        start_index = int(query_param(request, "StartIndex", "0"))
     except ValueError:
         start_index = 0
     try:
-        limit = int(_qp(request, "Limit", "-1"))
+        limit = int(query_param(request, "Limit", "-1"))
     except ValueError:
         limit = -1
 
@@ -303,9 +300,9 @@ async def endpoint_years(request: Request):
 
 
 async def endpoint_studios(request: Request):
-    parent_id = _qp(request, "parentid")
+    parent_id = query_param(request, "parentid", "")
     decoded_parent = decode_id(parent_id) if parent_id else None
-    search_term = _qp(request, "searchterm").lower()
+    search_term = query_param(request, "searchterm", "").lower()
     cache_version = getattr(config, "CACHE_VERSION", 0)
     server_id = getattr(config, "SERVER_ID", "stash-proxy")
 

@@ -13,12 +13,9 @@ from core import stash_client, jellyfin_mapper, similar
 from core.jellyfin_mapper import encode_id, decode_id, build_folder, generate_sort_name, generate_image_tag, stash_image_version
 from core.query_builder import StashQueryBuilder
 from core.vertical import filter_vertical_scenes
+from api.middleware import query_values
 
 logger = logging.getLogger(__name__)
-
-def _get_query_param(request: Request, param_name: str, default=None):
-    values = [value for key, value in request.query_params.multi_items() if key.lower() == param_name.lower()]
-    return ",".join(values) if values else default
 
 @dataclass
 class JellyfinItemQuery:
@@ -42,31 +39,31 @@ class JellyfinItemQuery:
     name_starts_with_or_greater: str
 
 def _parse_item_query(request: Request) -> JellyfinItemQuery:
-    parent_id = _get_query_param(request, "ParentId")
-    try: start_index = int(_get_query_param(request, "StartIndex", 0))
+    parent_id = query_values(request, "ParentId")
+    try: start_index = int(query_values(request, "StartIndex", 0))
     except: start_index = 0
-    try: limit = int(_get_query_param(request, "Limit", getattr(config, "DEFAULT_PAGE_SIZE", 50)))
+    try: limit = int(query_values(request, "Limit", getattr(config, "DEFAULT_PAGE_SIZE", 50)))
     except: limit = getattr(config, "DEFAULT_PAGE_SIZE", 50)
 
     return JellyfinItemQuery(
         parent_id=parent_id,
         decoded_parent_id=decode_id(parent_id) if parent_id else None,
-        ids_param=_get_query_param(request, "Ids"),
+        ids_param=query_values(request, "Ids"),
         start_index=start_index,
         limit=limit,
         original_limit=limit,
-        search_term=_get_query_param(request, "SearchTerm", ""),
-        person_ids=_get_query_param(request, "ArtistIds") or _get_query_param(request, "PeopleIds") or _get_query_param(request, "PersonIds"),
-        tags_param=_get_query_param(request, "Tags") or _get_query_param(request, "TagIds") or _get_query_param(request, "GenreIds"),
-        studio_ids_param=_get_query_param(request, "StudioIds"),
-        filters_string=_get_query_param(request, "Filters", ""),
-        recursive="true" in _get_query_param(request, "Recursive", "false").lower(),
-        item_types=_get_query_param(request, "IncludeItemTypes", "").lower(),
-        media_types=_get_query_param(request, "MediaTypes", "").lower(),
-        exclude_types=_get_query_param(request, "ExcludeItemTypes", "").lower(),
-        name_less_than=_get_query_param(request, "NameLessThan", ""),
-        name_starts_with=_get_query_param(request, "NameStartsWith", ""),
-        name_starts_with_or_greater=_get_query_param(request, "NameStartsWithOrGreater", "")
+        search_term=query_values(request, "SearchTerm", ""),
+        person_ids=query_values(request, "ArtistIds") or query_values(request, "PeopleIds") or query_values(request, "PersonIds"),
+        tags_param=query_values(request, "Tags") or query_values(request, "TagIds") or query_values(request, "GenreIds"),
+        studio_ids_param=query_values(request, "StudioIds"),
+        filters_string=query_values(request, "Filters", ""),
+        recursive="true" in query_values(request, "Recursive", "false").lower(),
+        item_types=query_values(request, "IncludeItemTypes", "").lower(),
+        media_types=query_values(request, "MediaTypes", "").lower(),
+        exclude_types=query_values(request, "ExcludeItemTypes", "").lower(),
+        name_less_than=query_values(request, "NameLessThan", ""),
+        name_starts_with=query_values(request, "NameStartsWith", ""),
+        name_starts_with_or_greater=query_values(request, "NameStartsWithOrGreater", "")
     )
 
 async def _get_libraries():
@@ -355,7 +352,7 @@ async def _handle_library_browse(request: Request, query: JellyfinItemQuery):
             logger.debug(f"BROWSE EARLY-RETURN: unhandled IncludeItemTypes={query.item_types!r} — returning empty")
             return JSONResponse({"Items": [], "TotalRecordCount": 0, "StartIndex": query.start_index})
 
-    exclude_types = _get_query_param(request, "ExcludeItemTypes", "").lower()
+    exclude_types = query_values(request, "ExcludeItemTypes", "").lower()
     if exclude_types and "movie" in exclude_types:
         if not serve_as_episodes:
             return JSONResponse({"Items": [], "TotalRecordCount": 0, "StartIndex": query.start_index})
@@ -559,7 +556,7 @@ async def endpoint_theme_songs(request: Request): return JSONResponse({"OwnerId"
 async def endpoint_special_features(request: Request): return JSONResponse([])
 
 async def endpoint_latest(request: Request):
-    parent_id = _get_query_param(request, "ParentId")
+    parent_id = query_values(request, "ParentId")
     decoded_parent_id = decode_id(parent_id) if parent_id else None
     
     builder = StashQueryBuilder(request, {"decoded_parent_id": decoded_parent_id})
@@ -574,10 +571,10 @@ async def endpoint_latest(request: Request):
     return JSONResponse([jellyfin_mapper.format_jellyfin_item(scene, parent_id=parent_id or safe_root, vertical=is_vertical) for scene in stash_data.get("scenes", [])])
 
 async def endpoint_resume(request: Request):
-    parent_id = _get_query_param(request, "ParentId")
+    parent_id = query_values(request, "ParentId")
     decoded_parent_id = decode_id(parent_id) if parent_id else None
     try:
-        limit = int(_get_query_param(request, "Limit", "12"))
+        limit = int(query_values(request, "Limit", "12"))
     except (ValueError, TypeError):
         limit = 12
 
@@ -614,7 +611,7 @@ async def endpoint_resume(request: Request):
     return JSONResponse({"Items": items, "TotalRecordCount": len(items), "StartIndex": 0})
 
 async def endpoint_search_hints(request: Request):
-    if search_term_too_short(_get_query_param(request, "SearchTerm", "")):
+    if search_term_too_short(query_values(request, "SearchTerm", "")):
         return JSONResponse({"SearchHints": [], "TotalRecordCount": 0})
     response = await endpoint_items(request)
     data = json.loads(response.body.decode('utf-8'))
@@ -623,7 +620,7 @@ async def endpoint_search_hints(request: Request):
               "MediaType": item.get("MediaType") or "Unknown", "Artists": [],
               "PrimaryImageTag": item.get("ImageTags", {}).get("Primary", "")} for item in data.get("Items", [])]
     
-    search_term = _get_query_param(request, "SearchTerm", "").lower()
+    search_term = query_values(request, "SearchTerm", "").lower()
     if search_term:
         all_tags = await stash_client.get_all_tags()
         for t in all_tags:
@@ -661,7 +658,7 @@ async def endpoint_similar_items(request: Request):
     """Route: Maps the similar Stash scenes to Jellyfin items."""
     item_id = request.path_params.get("item_id", "")
     try:
-        limit = int(_get_query_param(request, "Limit", "12"))
+        limit = int(query_values(request, "Limit", "12"))
     except ValueError:
         limit = 12
         
@@ -701,11 +698,11 @@ async def endpoint_shows_episodes(request: Request):
     decoded = decode_id(series_id)
 
     try:
-        start_index = int(_get_query_param(request, "startIndex") or _get_query_param(request, "StartIndex") or 0)
+        start_index = int(query_values(request, "StartIndex") or 0)
     except (ValueError, TypeError):
         start_index = 0
     try:
-        limit = int(_get_query_param(request, "limit") or _get_query_param(request, "Limit") or getattr(config, "DEFAULT_PAGE_SIZE", 50))
+        limit = int(query_values(request, "Limit") or getattr(config, "DEFAULT_PAGE_SIZE", 50))
     except (ValueError, TypeError):
         limit = getattr(config, "DEFAULT_PAGE_SIZE", 50)
 
@@ -751,7 +748,7 @@ async def endpoint_shows_episodes(request: Request):
 
 async def endpoint_next_up(request: Request):
     try:
-        limit = int(_get_query_param(request, "Limit", "24"))
+        limit = int(query_values(request, "Limit", "24"))
     except ValueError:
         limit = 24
 
@@ -759,7 +756,7 @@ async def endpoint_next_up(request: Request):
     # ParentId — scope the pool to vertical and mint vscene- ids so the tiles
     # composite on click (mirrors resume/latest); otherwise it's a global,
     # single-video discovery row.
-    parent_id = _get_query_param(request, "ParentId")
+    parent_id = query_values(request, "ParentId")
     decoded_parent_id = decode_id(parent_id) if parent_id else None
     is_vertical = decoded_parent_id == "root-vertical"
     logger.debug(f"Router -> Next Up Discovery Requested (Limit: {limit}, ParentId={parent_id!r} → {decoded_parent_id!r}, vertical={is_vertical})")

@@ -6,6 +6,7 @@ from starlette.responses import FileResponse, Response, StreamingResponse
 from starlette.requests import Request
 from starlette.background import BackgroundTask
 import config
+from api.middleware import query_param
 from core.jellyfin_mapper import decode_id
 from core.stash_client import call_graphql
 from core.redact import stash_http_client, strip_apikey
@@ -59,7 +60,7 @@ async def endpoint_item_image(request: Request):
     image_index = request.path_params.get("image_index")
     # FIX: Safely extract case-insensitive query parameters (?imageIndex=1 or ?Index=1)
     if not image_index:
-        image_index = next((v for k, v in request.query_params.items() if k.lower() in ("index", "imageindex")), "0")
+        image_index = query_param(request, "Index") or query_param(request, "ImageIndex") or "0"
 
     logger.debug(f"Image Request -> ID: '{item_id}', Type: '{image_type}', Index: '{image_index}'")
 
@@ -117,7 +118,7 @@ _VALIDATOR_HEADERS = ("etag", "last-modified")
 
 
 def _image_tag(request: Request) -> str | None:
-    return next((v for k, v in request.query_params.items() if k.lower() == "tag" and v), None)
+    return query_param(request, "Tag") or None
 
 
 def _tag_etag(request: Request, tag: str) -> str:
