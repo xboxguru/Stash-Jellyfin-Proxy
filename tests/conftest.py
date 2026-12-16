@@ -167,6 +167,24 @@ def reset_config():
 
 
 @pytest.fixture(autouse=True)
+def _no_real_media_probe(monkeypatch, tmp_path):
+    """Never run ffprobe or touch the real probe cache from tests.
+
+    Tests that exercise probing patch ``media_probe._run_ffprobe`` themselves.
+    """
+    from core import media_probe
+
+    async def _no_probe(scene_id):
+        return None
+
+    media_probe.clear_cache()
+    monkeypatch.setattr(media_probe, "_run_ffprobe", _no_probe)
+    monkeypatch.setattr(media_probe, "_cache_path", lambda: str(tmp_path / "media_probe_cache.json"))
+    yield
+    media_probe.clear_cache()
+
+
+@pytest.fixture(autouse=True)
 def reset_state():
     """Reset all in-memory state before every test."""
     state.authenticated_ips = {}

@@ -6,7 +6,7 @@ import re
 import unicodedata
 from typing import Dict, Any
 import config
-from core.device_profile import client_can_direct_play, stash_transcode_resolution
+from core.device_profile import direct_play_verdict, stash_transcode_resolution
 
 logger = logging.getLogger(__name__)
 
@@ -227,6 +227,33 @@ def _build_subtitle_streams(item_id: str, captions: list) -> list:
         })
     return streams
 
+def _apply_probe_to_streams(video_stream: dict, audio_stream: dict, info: dict | None) -> None:
+    """Fill MediaStream fields from ffprobe (core.media_probe), so clients see the
+    real bit depth, HDR / Dolby Vision range, profile, level and audio layout."""
+    if not info:
+        return
+    v = info.get("video") or {}
+    for key, value in (("BitDepth", v.get("bit_depth")), ("Profile", v.get("profile")),
+                       ("Level", v.get("level")), ("PixelFormat", v.get("pix_fmt")),
+                       ("RefFrames", v.get("ref_frames")), ("CodecTag", v.get("codec_tag")),
+                       ("AverageFrameRate", v.get("framerate")), ("RealFrameRate", v.get("real_framerate")),
+                       ("VideoRange", v.get("range")), ("VideoRangeType", v.get("range_type")),
+                       ("ColorTransfer", v.get("color_transfer")), ("ColorPrimaries", v.get("color_primaries")),
+                       ("ColorSpace", v.get("color_space")), ("DvProfile", v.get("dv_profile"))):
+        if value is not None:
+            video_stream[key] = value
+    if v.get("interlaced") is not None:
+        video_stream["IsInterlaced"] = bool(v["interlaced"])
+    if v.get("anamorphic") is not None:
+        video_stream["IsAnamorphic"] = bool(v["anamorphic"])
+    a = info.get("audio") or {}
+    for key, value in (("Channels", a.get("channels")), ("ChannelLayout", a.get("channel_layout")),
+                       ("SampleRate", a.get("sample_rate")), ("BitRate", a.get("bitrate")),
+                       ("Profile", a.get("profile")), ("BitDepth", a.get("bit_depth"))):
+        if value is not None:
+            audio_stream[key] = value
+
+
 def _build_media_sources(item_id: str, path: str, files: list, runtime_ticks: int, title: str, captions: list = None, vertical: bool = False, force_transcode_only: bool = False, playback: dict | None = None) -> list:
     """``playback`` (PlaybackInfo only): {"device_profile": dict, "max_bitrate": int}
     from the client's request — lets a client that lists the file's container and
@@ -243,6 +270,9 @@ def _build_media_sources(item_id: str, path: str, files: list, runtime_ticks: in
 
     video_stream = {**base_stream_flags, "Codec": v_codec, "Type": "Video", "Width": file_data.get("width") or 0, "Height": file_data.get("height") or 0, "Index": 0, "BitRate": file_data.get("bit_rate") or 0, "IsAVC": v_codec in ["h264", "avc"]}
     audio_stream = {**base_stream_flags, "Codec": a_codec, "Type": "Audio", "Index": 1, "Channels": 2}
+    playback = playback or {}
+    media_info = playback.get("media_info")
+    _apply_probe_to_streams(video_stream, audio_stream, media_info)
     subtitle_streams = _build_subtitle_streams(item_id, captions or [])
 
     media_source = {
@@ -255,15 +285,20 @@ def _build_media_sources(item_id: str, path: str, files: list, runtime_ticks: in
 
     forced_transcode = getattr(config, "ENABLE_FORCED_TRANSCODE", True)
     transcode_url = f"/Videos/{item_id}/master.m3u8"
-    playback = playback or {}
     stash_res = stash_transcode_resolution(playback.get("max_bitrate"), file_data.get("height"))
     if stash_res:
         transcode_url += f"?StashResolution={stash_res}"
+    # The client's DeviceProfile verdict: None when it sent no DirectPlayProfiles.
+    profile_verdict, profile_reason = direct_play_verdict(
+        playback.get("device_profile"), container, v_codec, a_codec,
+        file_data.get("bit_rate"), file_data, media_info)
     client_direct_play = (
-        needs_transcode and not vertical and not force_transcode_only
-        and client_can_direct_play(playback.get("device_profile"), container, v_codec, a_codec,
-                                   file_data.get("bit_rate"))
+        needs_transcode and not vertical and not force_transcode_only and profile_verdict is True
     )
+    # A browser-safe file the client's profile rules out (10-bit HEVC on an 8-bit
+    # decoder, Dolby Vision on an HDR10 display, 5.1 audio on a stereo-only app...):
+    # transcode instead of sending bytes the device can't decode.
+    profile_blocks = not needs_transcode and not vertical and profile_verdict is False
 
     if vertical:
         # Vertical Multi-View: always drive the triptych compositor.  Advertise an
@@ -293,6 +328,9 @@ def _build_media_sources(item_id: str, path: str, files: list, runtime_ticks: in
         # while DirectPlay is still advertised).
         media_source.update({"SupportsDirectPlay": False, "SupportsDirectStream": False, "TranscodingUrl": transcode_url, "TranscodingSubProtocol": "hls", "TranscodingContainer": "ts"})
         play_path = "forced-hls (client-requested)"
+    elif profile_blocks:
+        media_source.update({"SupportsDirectPlay": False, "SupportsDirectStream": False, "TranscodingUrl": transcode_url, "TranscodingSubProtocol": "hls", "TranscodingContainer": "ts"})
+        play_path = f"forced-hls (client profile: {profile_reason})"
     else:
         # Compatible file, no explicit transcode request → DirectPlay only, and crucially NO
         # TranscodingUrl.  Advertising a TranscodingUrl *alongside* DirectPlay (the old
@@ -306,7 +344,11 @@ def _build_media_sources(item_id: str, path: str, files: list, runtime_ticks: in
         media_source.update({"SupportsDirectPlay": True, "SupportsDirectStream": True, "DirectStreamUrl": f"/Videos/{item_id}/stream", "TranscodingSubProtocol": "http"})
         play_path = "directplay (forced-transcode on demand)" if forced_transcode else "directplay-only"
 
-    logger.info(f"PlaybackInfo MediaSource: item={item_id} play_path={play_path} codec={v_codec}/{container} forced_transcode={forced_transcode} force_transcode_only={force_transcode_only} stash_resolution={stash_res or 'ORIGINAL'}")
+    _probe_desc = (f"{(media_info or {}).get('video', {}).get('bit_depth')}-bit "
+                   f"{(media_info or {}).get('video', {}).get('range_type')}") if media_info else "unprobed"
+    logger.info(f"PlaybackInfo MediaSource: item={item_id} play_path={play_path} codec={v_codec}/{container} ({_probe_desc}) forced_transcode={forced_transcode} force_transcode_only={force_transcode_only} stash_resolution={stash_res or 'ORIGINAL'}")
+    if profile_verdict is not None:
+        logger.debug(f"PlaybackInfo DeviceProfile verdict: item={item_id} {profile_verdict} ({profile_reason})")
     return [sdk_complete_media_source(media_source)]
 
 def _build_people(performers: list, cache_version: int, fake_blurhash: str) -> list:
@@ -363,6 +405,17 @@ def _build_studios(studio_obj: dict, cache_version: int, fake_blurhash: str) -> 
         studio_item.update({"PrimaryImageTag": s_tag, "ImageTags": {"Primary": s_tag}, "ImageBlurHashes": {"Primary": {s_tag: fake_blurhash}}})
     return [studio_item]
 
+def _with_cached_probe(playback: dict | None, scene: dict) -> dict:
+    """``playback`` plus the cached ffprobe details for this scene, if any (no I/O
+    beyond the in-memory cache), so browse and detail responses report the real
+    stream properties once a file has been probed."""
+    playback = dict(playback or {})
+    if playback.get("media_info") is None:
+        from core import media_probe
+        playback["media_info"] = media_probe.cached_info(scene)
+    return playback
+
+
 def format_jellyfin_item(scene: Dict[str, Any], parent_id: str = None, vertical: bool = False, force_transcode_only: bool = False, playback: dict | None = None) -> Dict[str, Any]:
     raw_id = str(scene.get("id"))
     # Vertical-library items get a 'vscene-' id so playback triggers the compositor;
@@ -401,7 +454,7 @@ def format_jellyfin_item(scene: Dict[str, Any], parent_id: str = None, vertical:
         "ImageBlurHashes": {"Primary": {primary_tag: fake_blurhash}, "Thumb": {primary_tag: fake_blurhash}, "Backdrop": {backdrop_tag: fake_blurhash}},
         "RunTimeTicks": runtime_ticks, "Width": (files[0].get("width") or 0) if files else 0, "Height": (files[0].get("height") or 0) if files else 0,
         "Trickplay": _build_trickplay_dict(item_id, runtime_ticks, files),
-        "MediaSources": _build_media_sources(item_id, path, files, runtime_ticks, title, scene.get("captions"), vertical=vertical, force_transcode_only=force_transcode_only, playback=playback),
+        "MediaSources": _build_media_sources(item_id, path, files, runtime_ticks, title, scene.get("captions"), vertical=vertical, force_transcode_only=force_transcode_only, playback=_with_cached_probe(playback, scene)),
         "People": _build_people(scene.get("performers") or [], cache_version, fake_blurhash),
         "Studios": _build_studios(scene.get("studio"), cache_version, fake_blurhash),
         "UserData": {

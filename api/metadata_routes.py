@@ -187,6 +187,11 @@ async def _handle_scene_details(decoded_id: str, vertical: bool = False) -> JSON
 
     scene = await stash_client.get_scene(number_match.group())
     if scene:
+        if not vertical:
+            # The viewer is on the detail page, likely about to press play: read the
+            # file's stream details now so PlaybackInfo finds them cached.
+            from core import media_probe
+            media_probe.prewarm(scene)
         return JSONResponse(jellyfin_mapper.format_jellyfin_item(scene, vertical=vertical))
 
     logger.debug(f"Item not found in Stash: {decoded_id}")

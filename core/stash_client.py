@@ -29,7 +29,7 @@ def cache_log(func, *args, **kwargs):
 # Lightweight fields for fast library browsing (Grid View)
 BASE_SCENE_FIELDS = """
     id title code date details o_counter play_count rating100 created_at updated_at organized resume_time interactive
-    files { path duration video_codec audio_codec frame_rate bit_rate width height format size basename }
+    files { path duration video_codec audio_codec frame_rate bit_rate width height format size basename mod_time }
     studio { id name image_path }
     tags { id name }
     performers { name id image_path }

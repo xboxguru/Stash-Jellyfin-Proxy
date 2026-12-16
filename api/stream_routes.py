@@ -64,7 +64,7 @@ async def endpoint_playback_info(request: Request):
                 f"AudioStreamIndex={_body.get('AudioStreamIndex')}"
             )
             logger.debug(f"F2 PlaybackInfo RAW body: {_raw.decode('utf-8', 'replace')}")
-            logger.debug(f"F2 PlaybackInfo DeviceProfile: {json.dumps(_dp)[:4000]}")
+            logger.debug(f"F2 PlaybackInfo DeviceProfile: {json.dumps(_dp)[:65536]}")
         except Exception as e:
             logger.warning(f"F2 PlaybackInfo body parse failed: {e}")
 
@@ -113,12 +113,22 @@ async def endpoint_playback_info(request: Request):
             (_dp or {}).get("MaxStreamingBitrate") if isinstance(_dp, dict) else None,
         ),
     }
+    # A client that sends DirectPlayProfiles gets its CodecProfile conditions
+    # checked (bit depth, HDR / Dolby Vision, level...), which needs the file's
+    # real stream details. Cached after the first probe; bounded wait otherwise.
+    if (playback["device_profile"] or {}).get("DirectPlayProfiles"):
+        from core import media_probe
+        playback["media_info"] = await media_probe.get_info(scene, timeout=_PROBE_WAIT_SECONDS)
     jellyfin_item = jellyfin_mapper.format_jellyfin_item(scene, force_transcode_only=force_transcode_only,
                                                          playback=playback)
     return JSONResponse({
         "MediaSources": jellyfin_item.get("MediaSources", []),
         "PlaySessionId": f"stash_{raw_id}"
     })
+
+# How long PlaybackInfo waits for a first-time ffprobe before deciding without it.
+_PROBE_WAIT_SECONDS = 5.0
+
 
 def _query_ci(request: Request, name: str):
     """A query parameter, ignoring the client's casing."""
