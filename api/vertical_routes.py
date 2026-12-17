@@ -294,7 +294,10 @@ async def endpoint_vertical_manifest(request: Request) -> Response:
         vdebug(logger, f"Vertical: manifest request (re)warmed session {session_id!r} seek={seek}")
 
     _vertical_manager.touch(session_id)
-    base = f"{request.url.scheme}://{request.url.netloc}"
+    # Root-relative segment URLs: the client resolves them against the playlist
+    # URL, keeping the https scheme a TLS reverse proxy terminated (an absolute
+    # http:// URL built from the request we see would be blocked).
+    base = ""
     body = _build_vod_playlist(session_id, base, duration)
     logger.trace(f"Vertical: served synthetic VOD playlist for session {session_id!r} seek={seek}")
     return Response(

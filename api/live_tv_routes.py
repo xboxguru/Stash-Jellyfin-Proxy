@@ -177,7 +177,12 @@ async def endpoint_stash_channel_stream(request: Request):
     except OSError:
         return Response(status_code=502)
 
-    # Rewrite relative segment filenames → absolute URLs through our proxy.
+    # Rewrite bare segment filenames → root-relative paths through our proxy.
+    # Root-relative, not absolute: behind a TLS reverse proxy the request we
+    # see is plain http, and an http:// segment URL inside an https playlist
+    # is blocked (mixed content in browsers; ExoPlayer refuses the http→https
+    # redirect).  The client resolves the path against the playlist URL, so it
+    # keeps whatever scheme and host it used to reach us.
     # Strip #EXT-X-DISCONTINUITY: all content is normalized to the same
     # codec/resolution/fps so there's no actual discontinuity.  The tag causes
     # Android TV's hardware H.264 decoder to tear down and reinitialize (~20s
@@ -186,7 +191,7 @@ async def endpoint_stash_channel_stream(request: Request):
     # do not use it.  #EXT-X-PROGRAM-DATE-TIME (added via the FFmpeg
     # program_date_time hls_flag) is the correct live-edge anchor and replaces
     # that hack.
-    base = f"{request.url.scheme}://{request.url.netloc}"
+    base = ""
     out_lines = []
     for line in raw.splitlines():
         s = line.strip()

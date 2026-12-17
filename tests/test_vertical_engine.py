@@ -75,6 +75,13 @@ class TestSyntheticPlaylist:
         assert f"#EXT-X-TARGETDURATION:{int(self.S)}" in lines
         assert lines[-1] == "#EXT-X-ENDLIST"
 
+    def test_root_relative_segments(self):
+        # The route passes base="" so segment URLs resolve against the playlist
+        # URL — an absolute http:// URL breaks behind a TLS reverse proxy.
+        body = _build_vod_playlist("1-a", "", 2 * self.S)
+        segs = [l for l in body.splitlines() if l and not l.startswith("#")]
+        assert segs == ["/vertical/1-a/seg/seg00000.ts", "/vertical/1-a/seg/seg00001.ts"]
+
     def test_exact_multiple_has_full_final_segment(self):
         body = _build_vod_playlist("1-a", "http://p", 2 * self.S)
         extinf = [l for l in body.splitlines() if l.startswith("#EXTINF")]
