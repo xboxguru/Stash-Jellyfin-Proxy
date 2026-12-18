@@ -429,6 +429,14 @@ class TestCommandPacing:
         cmd = build_composite_cmd("ff", "1", "2", "3", 0.0, "out", pace_args=pace)
         assert "-readrate" in cmd and "1.5" in cmd and "-re" not in cmd
 
+    def test_lane_scalers_cap_threads(self):
+        # Uncapped, each of the three scalers spawns a CPU-count thread pool
+        # and they contend; every lane must carry the cap.
+        cmd = build_composite_cmd("ff", "1", "2", "3", 0.0, "out", pace_args=())
+        graph = cmd[cmd.index("-filter_complex") + 1]
+        assert graph.count("scale=") == 3
+        assert graph.count(":threads=4,") == 3
+
     def test_side_phasing_applies_input_seeks(self):
         cmd = build_composite_cmd("ff", "1", "2", "3", 40.0, "out",
                                   left_seek=2.0, right_seek=3.0, pace_args=())

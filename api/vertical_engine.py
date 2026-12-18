@@ -68,11 +68,25 @@ from api.live_tv_engine import (
 
 logger = logging.getLogger(__name__)
 
-# One segment = 2 s (was 4 s: halving it halves the media the readiness gate
-# waits for).  The master's `force_key_frames` / `-hls_time` and the synthetic
-# playlist's EXTINF cadence are all derived from this — segment index N ⇔
-# center time N*SEG_DURATION.  Must be a whole number of seconds.
-SEG_DURATION = 2.0
+# One segment = 1 s (was 2 s, before that 4 s).  The readiness gate waits for
+# VERTICAL_READY_SEGMENTS whole segments, and a segment is only finalized when the
+# keyframe that starts the next one is encoded, so shorter segments mean less
+# media to composite before PlaybackInfo returns.  Measured on the Unraid host,
+# the first segment arrived ~0.6–1 s sooner than with 2 s segments.  The master's
+# `force_key_frames` / `-hls_time` and the synthetic playlist's EXTINF cadence
+# are all derived from this — segment index N ⇔ center time N*SEG_DURATION.
+# Must be a whole number of seconds.
+SEG_DURATION = 1.0
+
+# Threads per lane scaler.  Left unset, swscale sizes its slice-thread pool to
+# the host's CPU count — 32 threads on the 32-thread server — for each of the
+# three lanes, and they mostly contend: ~110–125 CPU-seconds to composite 8 s of
+# a 1080×1920 trio.  4 threads per lane cut that ~5× and started trios 1–2 s
+# sooner; 1 thread was slower on lighter sources.
+_LANE_SCALE_THREADS = 4
+# One lane: cover-scale to the 608×1080 cell, centre-crop (see build_composite_cmd).
+_LANE = ("scale=608:1080:force_original_aspect_ratio=increase:force_divisible_by=2:"
+         f"threads={_LANE_SCALE_THREADS},crop=608:1080,setsar=1")
 
 # A forward segment request within this many segments of the live encode head is
 # treated as normal read-ahead and WAITED for (the run advances to the end on its
@@ -176,10 +190,9 @@ def build_composite_cmd(ffmpeg_bin: str, left_id: str, center_id: str,
         # produces a frame narrower than the crop, and `crop=608:1080` aborts the
         # whole composite ("Invalid too big size for width 608").  Cover-then-crop
         # guarantees the scaled frame is always ≥ the crop in both dimensions.
+        # `threads=` caps each lane's scaler — see _LANE_SCALE_THREADS.
         "-filter_complex",
-        "[0:v]scale=608:1080:force_original_aspect_ratio=increase:force_divisible_by=2,crop=608:1080,setsar=1[l];"
-        "[1:v]scale=608:1080:force_original_aspect_ratio=increase:force_divisible_by=2,crop=608:1080,setsar=1[c];"
-        "[2:v]scale=608:1080:force_original_aspect_ratio=increase:force_divisible_by=2,crop=608:1080,setsar=1[r];"
+        f"[0:v]{_LANE}[l];[1:v]{_LANE}[c];[2:v]{_LANE}[r];"
         "[l][c][r]hstack=inputs=3,pad=1920:1080:(ow-iw)/2:0:black,fps=30,format=yuv420p[v]",
         "-map", "[v]", "-shortest",
         *(["-t", f"{duration:.3f}"] if duration and duration > 0 else []),

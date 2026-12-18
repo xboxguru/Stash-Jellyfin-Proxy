@@ -260,9 +260,9 @@ no relay in the path and runs full-speed.
 [pace]              [-ss S]      -i <center>  # the clock; center -ss = seek position
 [pace] -stream_loop -1 [-ss Rs] -i <right>   # side, loops forever; -ss phases it
 -filter_complex
-  [0:v]scale=608:1080:force_original_aspect_ratio=increase:force_divisible_by=2,crop=608:1080,setsar=1[l];
-  [1:v]scale=608:1080:force_original_aspect_ratio=increase:force_divisible_by=2,crop=608:1080,setsar=1[c];
-  [2:v]scale=608:1080:force_original_aspect_ratio=increase:force_divisible_by=2,crop=608:1080,setsar=1[r];
+  [0:v]scale=608:1080:force_original_aspect_ratio=increase:force_divisible_by=2:threads=4,crop=608:1080,setsar=1[l];
+  [1:v]scale=608:1080:force_original_aspect_ratio=increase:force_divisible_by=2:threads=4,crop=608:1080,setsar=1[c];
+  [2:v]scale=608:1080:force_original_aspect_ratio=increase:force_divisible_by=2:threads=4,crop=608:1080,setsar=1[r];
   [l][c][r]hstack=inputs=3,pad=1920:1080:(ow-iw)/2:0:black,fps=30,format=yuv420p[v]
 -map "[v]" -shortest -f rawvideo <v pipe>
 ```
@@ -271,7 +271,9 @@ Each lane **scales to cover** the 608×1080 cell (`force_original_aspect_ratio=i
 then centre-crops to exactly **608×1080** — a plain `scale=-2:1080` would leave a source
 narrower than 608/1080 (≈0.563, i.e. taller than 9:16 — e.g. a 720×1282 clip → 606 px)
 narrower than the crop, and `crop=608:1080` then aborts the whole composite ("Invalid too
-big size for width 608"). `hstack` → 1824×1080; `pad` centers to exactly 1920×1080. Sides
+big size for width 608"). `threads=4` caps each lane's scaler (`_LANE_SCALE_THREADS`): left
+unset, swscale sizes its thread pool to the host CPU count, and on a 32-thread host the three
+lanes' pools mostly contend — ~5× the CPU time and a slower start. `hstack` → 1824×1080; `pad` centers to exactly 1920×1080. Sides
 loop infinitely; the composite is bounded by an explicit `-t (center_duration − seek)` so it
 exits at center EOF — `-shortest` alone is a **no-op** here (the filtergraph has a single
 output stream), so without `-t` the composite hangs on the ended center input, freezing a
@@ -313,14 +315,14 @@ because of five interlocking pieces:
 **1. Synthetic VOD playlist (proxy-owned).** `/vertical/{session}/master.m3u8` does *not*
 relay FFmpeg's playlist. The proxy synthesizes a complete `#EXT-X-PLAYLIST-TYPE:VOD`
 playlist (`_build_vod_playlist` in `api/vertical_routes.py`) covering the *entire* center
-duration with uniform `SEG_DURATION` (2 s) segments (the final segment declares its true, shorter length),
+duration with uniform `SEG_DURATION` (1 s) segments (the final segment declares its true, shorter length),
 ended by `EXT-X-ENDLIST`. ExoPlayer derives its seekable range from the playlist, not the
 advertised `RunTimeTicks`, so the full timeline is seekable from the first fetch. The
 segment↔time contract is exact: the master forces keyframes with
-`force_key_frames expr:gte(t,n_forced*2)` and cuts at `-hls_time 2`, so segment *N* always
-covers center time `[N*2, N*2+2)`. Both are derived from `SEG_DURATION` in
-`api/vertical_engine.py` (2 s since 2026-12; was 4 s — halving it halved the media the
-readiness gate waits for). The master runs `-hls_flags independent_segments+temp_file`: **`temp_file`** is
+`force_key_frames expr:gte(t,n_forced*1)` and cuts at `-hls_time 1`, so segment *N* always
+covers center time `[N, N+1)`. Both are derived from `SEG_DURATION` in
+`api/vertical_engine.py` (1 s since 2026-12-17; was 2 s, and 4 s before that — each cut
+shrinks the media the readiness gate waits for). The master runs `-hls_flags independent_segments+temp_file`: **`temp_file`** is
 essential — because the playlist advertises every segment up front, a client can request
 seg *N* the instant it seeks there, and without `temp_file` the muxer's `seg{N}.ts` exists
 (and would be served) while still being written or left partial by a teardown; `temp_file`
